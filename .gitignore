@@ -7,3 +7,9 @@
 .blood/
 *.tmp
 .DS_Store
+
+# Stage 2 Worker
+worker/node_modules/
+worker/.wrangler/
+worker/dist/
+worker/.dev.vars*

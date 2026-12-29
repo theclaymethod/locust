@@ -1,0 +1,106 @@
+import type { Env } from "./board_do";
+import { handleMcp } from "./mcp";
+import { VERSION } from "./model";
+import { ArgError, UnknownSeqError, isRecord, openBoard } from "./operations";
+import type { Args, Operations } from "./operations";
+
+export { BoardDO } from "./board_do";
+
+const DEFAULT_BOARD = "default";
+
+type Route = { method: "GET" | "POST"; run: (board: Operations, args: Args) => Promise<object> };
+
+const ROUTES = new Map<string, Route>([
+  ["init", { method: "POST", run: (board, args) => board.init(args) }],
+  ["join", { method: "POST", run: (board, args) => board.join(args) }],
+  ["sync", { method: "POST", run: (board, args) => board.sync(args) }],
+  ["send", { method: "POST", run: (board, args) => board.send({ ...args, kind: args.kind ?? "post" }) }],
+  ["claim", { method: "POST", run: (board, args) => board.claim(args) }],
+  ["ack", { method: "POST", run: (board, args) => board.ack(args) }],
+  ["ready", { method: "POST", run: (board, args) => board.ready(args) }],
+  ["read", { method: "GET", run: (board, args) => board.read(args) }],
+  ["inbox", { method: "GET", run: (board, args) => board.inbox(args) }],
+  ["status", { method: "GET", run: (board) => board.status() }],
+]);
+
+const errorResponse = (status: number, error: string, headers?: HeadersInit): Response =>
+  Response.json({ ok: false, error }, { status, headers });
+
+const methodNotAllowed = (allow: string): Response =>
+  errorResponse(405, `method not allowed; use ${allow}`, { Allow: allow });
+
+/** Hashing first gives `timingSafeEqual` equal-length inputs without revealing the token's length. */
+async function isAuthorized(request: Request, env: Env): Promise<boolean> {
+  if (env.LOCUST_TOKEN === undefined) return true;
+  const presented = /^Bearer +(\S+)$/i.exec(request.headers.get("Authorization") ?? "")?.[1];
+  if (presented === undefined) return false;
+  const encoder = new TextEncoder();
+  const [actual, expected] = await Promise.all([
+    crypto.subtle.digest("SHA-256", encoder.encode(presented)),
+    crypto.subtle.digest("SHA-256", encoder.encode(env.LOCUST_TOKEN)),
+  ]);
+  return crypto.subtle.timingSafeEqual(actual, expected);
+}
+
+/** An empty body is allowed, since `init` needs no fields. */
+async function bodyArgs(request: Request): Promise<Args> {
+  const text = await request.text();
+  if (text.trim() === "") return {};
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new ArgError("request body is not valid JSON");
+  }
+  if (!isRecord(body)) throw new ArgError("request body must be a JSON object");
+  return body;
+}
+
+/** Gives numeric and boolean query parameters their JSON types; the rest stay strings. */
+function queryArgs(params: URLSearchParams): Args {
+  const args: Record<string, unknown> = Object.fromEntries(params);
+  const since = params.get("since");
+  if (since !== null && /^\d+$/.test(since)) args.since = Number(since);
+  const peek = params.get("peek");
+  if (peek === "true" || peek === "false") args.peek = peek === "true";
+  return args;
+}
+
+async function route(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  if (url.pathname === "/health") {
+    if (request.method !== "GET") return methodNotAllowed("GET");
+    return Response.json({ ok: true, service: "locust-worker", version: VERSION });
+  }
+  if (!(await isAuthorized(request, env))) {
+    return errorResponse(401, "missing or invalid bearer token", { "WWW-Authenticate": "Bearer" });
+  }
+
+  const [, boardId, action] = /^\/boards\/([^/]+)\/([^/]+)$/.exec(url.pathname) ?? [];
+  if (url.pathname === "/mcp" || action === "mcp") {
+    if (request.method !== "POST") return methodNotAllowed("POST");
+    return handleMcp(request, env, boardId ?? DEFAULT_BOARD);
+  }
+  const target = action === undefined ? undefined : ROUTES.get(action);
+  if (boardId === undefined || target === undefined) return errorResponse(404, "not found");
+  if (request.method !== target.method) return methodNotAllowed(target.method);
+
+  const board = openBoard(env, boardId);
+  const args = target.method === "GET" ? queryArgs(url.searchParams) : await bodyArgs(request);
+  const result = await target.run(board, args);
+  const refused = action === "ready" && "ok" in result && result.ok === false;
+  return Response.json(result, { status: refused ? 409 : 200 });
+}
+
+export default {
+  async fetch(request, env): Promise<Response> {
+    try {
+      return await route(request, env);
+    } catch (error) {
+      if (error instanceof ArgError) return errorResponse(400, error.message);
+      if (error instanceof UnknownSeqError) return errorResponse(404, error.message);
+      console.error({ message: "request failed", method: request.method, error: String(error) });
+      return errorResponse(500, "internal error");
+    }
+  },
+} satisfies ExportedHandler<Env>;

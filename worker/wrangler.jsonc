@@ -1,0 +1,11 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "locust-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-17",
+  "durable_objects": {
+    "bindings": [{ "name": "BOARD_DO", "class_name": "BoardDO" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["BoardDO"] }],
+  "observability": { "enabled": true, "traces": { "enabled": true } }
+}

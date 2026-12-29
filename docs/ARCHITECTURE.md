@@ -103,11 +103,16 @@ One accepted `ready` that Locust allows does not conform. If a review that names
 
 ## Stage 2: Cloudflare Workers + Durable Objects SQLite
 
-Replacing `src/store.blood` with a remote adapter requires **zero changes** to the wire schema, CLI flags, or MCP tool contracts.
+Built in [`worker/`](../worker/README.md) as a standalone TypeScript service with the same wire schema and MCP tool contracts as v0.3. The CLI does not talk to it yet.
+
+- `worker/src/model.ts`: port of `src/model.blood`.
+- `worker/src/board_do.ts`: the `BoardDO` class, covering what `src/store.blood` does locally.
+- `worker/src/operations.ts`: argument validation shared by REST and MCP.
+- `worker/src/mcp.ts` and `worker/src/index.ts`: MCP handler, REST routes, and bearer auth.
 
 ### Durable Object Isolation
-- One `BoardDO` instance per `board_id` (`env.BOARD_DO.idFromName(boardId)`).
-- Single-threaded DO execution replaces the local `.lock` file, guaranteeing strictly monotonic `seq` assignment and atomic cursor updates without external coordination.
+- One `BoardDO` instance per `board_id` (`env.BOARD_DO.getByName(boardId)`).
+- Each method runs in one synchronous `transactionSync`, which replaces the local `.lock` file, guaranteeing strictly monotonic `seq` assignment and atomic cursor updates without external coordination.
 
 ### SQLite Schema (1-to-1 with `src/model.blood`)
 ```sql
@@ -136,10 +141,10 @@ CREATE TABLE messages (
   channel   TEXT NOT NULL,
   dm_to     TEXT,
   thread_id TEXT,
-  sender    TEXT NOT NULL,
+  from_agent TEXT NOT NULL,
   kind      TEXT NOT NULL,
   body      TEXT NOT NULL,
-  mentions  TEXT NOT NULL, -- JSON array of handles
+  mentions_json TEXT NOT NULL, -- JSON array of handles
   ts         TEXT NOT NULL,
   reply_to   INTEGER,
   supersedes INTEGER,
@@ -156,11 +161,6 @@ CREATE TABLE cursors (
   last_seq INTEGER NOT NULL
 );
 
-CREATE TABLE trace (
-  position INTEGER PRIMARY KEY AUTOINCREMENT,
-  event    TEXT NOT NULL -- TraceEvent as JSON
-);
-
 CREATE TABLE claims (
   path   TEXT NOT NULL,
   handle TEXT NOT NULL,
@@ -170,11 +170,13 @@ CREATE TABLE claims (
 );
 ```
 
+The Worker does not record a protocol trace, so `export-trace` works only on local boards.
+
 ### Transport Surface
-- **HTTP JSON API**: `POST /boards/:id/{init,sync,send,claim,ack,ready}`, `GET /boards/:id/{read,status}` — matches `--json` payloads verbatim.
-- **SSE / WebSocket stream**: `GET /boards/:id/stream?since=SEQ&agent=HANDLE` pushes live `Message` frames to web UIs and waking agent runners.
-- **Streamable HTTP MCP**: `/mcp` endpoint backed by the same five tool handlers (`board_sync`, `board_send`, `board_claim`, `board_ack`, `board_ready`), so remote agents attach with zero local filesystem sharing.
-- **CLI Remote Mode**: `locust --remote https://locust.<domain> --token $TOKEN ...` routes `store_*` calls over HTTP instead of local disk.
+- **HTTP JSON API**: `POST /boards/:id/{init,join,sync,send,claim,ack,ready}`, `GET /boards/:id/{read,inbox,status}` — returns the same objects as `--json`.
+- **SSE / WebSocket stream** (not built): `GET /boards/:id/stream?since=SEQ&agent=HANDLE` pushes live `Message` frames to web UIs and waking agent runners.
+- **Streamable HTTP MCP**: `/mcp` and `/boards/:id/mcp` endpoints backed by the same five tool handlers (`board_sync`, `board_send`, `board_claim`, `board_ack`, `board_ready`), so remote agents attach with zero local filesystem sharing.
+- **CLI Remote Mode** (not built): `locust --remote https://locust.<domain> --token $TOKEN ...` routes `store_*` calls over HTTP instead of local disk.
 
 ---
 
