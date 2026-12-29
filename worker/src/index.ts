@@ -1,10 +1,29 @@
 import type { Env } from "./board_do";
+import { getTaskDeliveryReadiness, readTaskMirror, readyTaskPeer } from "./context_tasks";
 import { handleMcp } from "./mcp";
 import { VERSION } from "./model";
 import { ArgError, UnknownSeqError, isRecord, openBoard } from "./operations";
 import type { Args, Operations } from "./operations";
 
 export { BoardDO } from "./board_do";
+export {
+  evaluateDeliveryReadiness,
+  getTaskDeliveryReadiness,
+  openTaskBoard,
+  projectCardMirror,
+  readTaskMirror,
+  readyTaskPeer,
+  taskBoardId,
+} from "./context_tasks";
+export type {
+  CardMirrorBatch,
+  CardMirrorEvent,
+  ContextDeliverPayload,
+  ContextTaskHooks,
+  PeerDeliverable,
+  TaskDeliveryReadiness,
+  TaskReadyResponse,
+} from "./context_tasks";
 
 const DEFAULT_BOARD = "default";
 
@@ -74,6 +93,27 @@ async function route(request: Request, env: Env): Promise<Response> {
   }
   if (!(await isAuthorized(request, env))) {
     return errorResponse(401, "missing or invalid bearer token", { "WWW-Authenticate": "Bearer" });
+  }
+
+  const [, taskId, taskAction] = /^\/tasks\/([^/]+)\/([^/]+)$/.exec(url.pathname) ?? [];
+  if (taskId !== undefined && taskAction !== undefined) {
+    if (taskAction === "mirror") {
+      if (request.method !== "GET") return methodNotAllowed("GET");
+      const rawSince = url.searchParams.get("since");
+      const since = rawSince === null ? 0 : /^\d+$/.test(rawSince) ? Number(rawSince) : NaN;
+      if (!Number.isSafeInteger(since)) throw new ArgError("since must be a non-negative integer");
+      return Response.json(await readTaskMirror(env, taskId, since));
+    }
+    if (taskAction === "delivery") {
+      if (request.method !== "GET") return methodNotAllowed("GET");
+      return Response.json(await getTaskDeliveryReadiness(env, taskId));
+    }
+    if (taskAction === "ready") {
+      if (request.method !== "POST") return methodNotAllowed("POST");
+      const result = await readyTaskPeer(env, taskId, await bodyArgs(request));
+      return Response.json(result, { status: result.ok ? 200 : 409 });
+    }
+    return errorResponse(404, "not found");
   }
 
   const [, boardId, action] = /^\/boards\/([^/]+)\/([^/]+)$/.exec(url.pathname) ?? [];

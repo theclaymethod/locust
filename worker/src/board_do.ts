@@ -344,6 +344,14 @@ export class BoardDO extends DurableObject<Env> {
     return this.#atomically(() => this.#status(boardId));
   }
 
+  /** Returns annotated messages after `sinceSeq` for Context Tasks card-event mirroring. */
+  mirrorMessages(boardId: string, sinceSeq = 0): Message[] {
+    return this.#atomically(() => {
+      this.#ensureBoard(boardId);
+      return this.#log().messages.filter((msg) => msg.seq > sinceSeq);
+    });
+  }
+
   #atomically<T>(transition: () => T): T {
     return this.ctx.storage.transactionSync(transition);
   }
