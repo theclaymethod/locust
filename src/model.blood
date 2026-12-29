@@ -212,10 +212,6 @@ struct BoardStatus {
     converged: bool,
 }
 
-fn is_valid_kind(kind: str) -> bool {
-    is_channel_kind(kind) || kind == "dm" || kind == "ack"
-}
-
 /// Kinds a channel post may carry. `dm` needs a recipient and `ack` needs a target seq.
 fn is_channel_kind(kind: str) -> bool {
     kind == "post" || kind == "finding" || kind == "decision" || kind == "claim" || is_review_kind(kind)

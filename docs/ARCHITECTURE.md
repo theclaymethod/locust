@@ -115,60 +115,12 @@ Built in [`worker/`](../worker/README.md) as a standalone TypeScript service wit
 - Each method runs in one synchronous `transactionSync`, which replaces the local `.lock` file, guaranteeing strictly monotonic `seq` assignment and atomic cursor updates without external coordination.
 
 ### SQLite Schema (1-to-1 with `src/model.blood`)
-```sql
-CREATE TABLE boards (
-  id          TEXT PRIMARY KEY,
-  title       TEXT NOT NULL,
-  created_at  TEXT NOT NULL,
-  base_commit TEXT
-);
 
-CREATE TABLE agents (
-  handle    TEXT PRIMARY KEY,
-  model     TEXT NOT NULL,
-  role      TEXT NOT NULL,
-  status    TEXT NOT NULL,
-  last_seen TEXT NOT NULL,
-  commit_sha TEXT,
-  summary   TEXT,
-  branch    TEXT
-);
-
-CREATE TABLE messages (
-  seq       INTEGER PRIMARY KEY AUTOINCREMENT,
-  id        TEXT NOT NULL UNIQUE,
-  board_id  TEXT NOT NULL,
-  channel   TEXT NOT NULL,
-  dm_to     TEXT,
-  thread_id TEXT,
-  from_agent TEXT NOT NULL,
-  kind      TEXT NOT NULL,
-  body      TEXT NOT NULL,
-  mentions_json TEXT NOT NULL, -- JSON array of handles
-  ts         TEXT NOT NULL,
-  reply_to   INTEGER,
-  supersedes INTEGER,
-  resolution TEXT,
-  commit_sha TEXT
-);
-
-CREATE INDEX idx_messages_channel_seq ON messages(channel, seq);
-CREATE INDEX idx_messages_dm_seq      ON messages(dm_to, seq);
-CREATE INDEX idx_messages_kind_seq    ON messages(kind, seq);
-
-CREATE TABLE cursors (
-  agent    TEXT PRIMARY KEY,
-  last_seq INTEGER NOT NULL
-);
-
-CREATE TABLE claims (
-  path   TEXT NOT NULL,
-  handle TEXT NOT NULL,
-  note   TEXT,
-  ts     TEXT NOT NULL,
-  PRIMARY KEY (path, handle)
-);
-```
+The [Worker schema](../worker/src/board_do.ts#L79-L129) defines the tables for
+[Board, Agent, Message, Cursor and Claim](../src/model.blood) as `boards`,
+`agents`, `messages`, `cursors` and `claims`. Messages store the sender in
+`from_agent` and handles as a JSON array in `mentions_json`. Indexes pair
+channel, DM recipient or kind with sequence number for ordered reads.
 
 The Worker does not record a protocol trace, so `export-trace` works only on local boards.
 

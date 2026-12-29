@@ -400,60 +400,35 @@ fn dispatch(args: Vec<str>) -> u8
         return 0
     }
 
-    if cmd == "post" {
+    if cmd == "post" || cmd == "dm" {
+        let dm = cmd == "dm"
         if pos.len() < 2 {
-            std.sys.Stdio.eprintln("usage: locust post <channel> <message> --from <handle> [--kind post|finding|review|blocker|claim|decision] [--thread ID] [--reply-to SEQ] [--supersedes SEQ]")
+            if dm {
+                std.sys.Stdio.eprintln("usage: locust dm <to> <message> --from <handle> [--kind dm|review|blocker] [--thread ID] [--reply-to SEQ] [--supersedes SEQ]")
+            } else {
+                std.sys.Stdio.eprintln("usage: locust post <channel> <message> --from <handle> [--kind post|finding|review|blocker|claim|decision] [--thread ID] [--reply-to SEQ] [--supersedes SEQ]")
+            }
             return 2
         }
-        let channel = normalize_channel(pos[0])
+        let channel = if dm { "dm" } else { normalize_channel(pos[0]) }
         if channel.is_empty() { fail ArgError { message: "post: channel is empty" } }
         let body = pos[1].clone()
         let from = if opt_value(args, "--from") is .Some(f) { f } else {
-            std.sys.Stdio.eprintln("locust post: --from <handle> is required")
+            std.sys.Stdio.eprintln("locust $cmd: --from <handle> is required")
             return 2
         }
-        let kind = opt_value(args, "--kind") ?? "post"
-        if !is_channel_kind(kind) {
+        let kind = opt_value(args, "--kind") ?? cmd
+        if dm && kind != "dm" && !is_review_kind(kind) {
+            fail ArgError { message: "dm: invalid --kind '$kind' (expected dm|review|blocker)" }
+        }
+        if !dm && !is_channel_kind(kind) {
             std.sys.Stdio.eprintln("locust post: invalid --kind '$kind' (expected post|finding|review|blocker|claim|decision)")
             return 2
         }
         let thread_id = opt_value(args, "--thread")
         let msg = store_send(root_dir, board_id, Draft {
             channel,
-            thread_id,
-            from,
-            kind,
-            body,
-            reply_to: opt_seq(args, "--reply-to")?,
-            supersedes: opt_seq(args, "--supersedes")?,
-        })?
-        if json_mode {
-            std.sys.Stdio.write_out("${pretty_json(std.json.encode(msg))}\n")?
-        } else {
-            std.sys.Stdio.write_out("${format_message_line(msg)}\n")?
-        }
-        return 0
-    }
-
-    if cmd == "dm" {
-        if pos.len() < 2 {
-            std.sys.Stdio.eprintln("usage: locust dm <to> <message> --from <handle> [--kind dm|review|blocker] [--thread ID] [--reply-to SEQ] [--supersedes SEQ]")
-            return 2
-        }
-        let to = pos[0].clone()
-        let body = pos[1].clone()
-        let from = if opt_value(args, "--from") is .Some(f) { f } else {
-            std.sys.Stdio.eprintln("locust dm: --from <handle> is required")
-            return 2
-        }
-        let thread_id = opt_value(args, "--thread")
-        let kind = opt_value(args, "--kind") ?? "dm"
-        if kind != "dm" && !is_review_kind(kind) {
-            fail ArgError { message: "dm: invalid --kind '$kind' (expected dm|review|blocker)" }
-        }
-        let msg = store_send(root_dir, board_id, Draft {
-            channel: "dm",
-            dm_to: .Some(to),
+            dm_to: if dm { .Some(pos[0].clone()) } else { .None },
             thread_id,
             from,
             kind,

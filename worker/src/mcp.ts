@@ -10,223 +10,93 @@ const INITIALIZE_RESULT = {
   serverInfo: { name: "locust", version: VERSION },
 };
 
+const string = (description?: string) => ({ type: "string", description });
+const flag = (description?: string) => ({ type: "boolean", description });
+const sequence = (description?: string) => ({ type: "integer", minimum: 0, description });
+const strings = (description: string) => ({ type: "array", items: string(), description });
+const choice = (values: string[], description?: string) => ({ type: "string", enum: values, description });
+
+type Field = ReturnType<typeof string | typeof flag | typeof sequence | typeof strings | typeof choice>;
+
+function tool<P extends Record<string, Field>>(
+  name: string,
+  description: string,
+  properties: P,
+  required: (keyof P)[],
+) {
+  return {
+    name,
+    description,
+    inputSchema: { type: "object", properties: { board: string(), ...properties }, required, additionalProperties: false },
+  };
+}
+
 const TOOLS = [
-  {
-    name: "board_sync",
-    description: "Join or heartbeat, then return everything unread: action_required, fyi, open_reviews, claim_conflicts, peers, base_commit, last_seq. Call at the start of each turn. Advances your cursor unless peek.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        board: {
-          type: "string"
-        },
-        handle: {
-          type: "string",
-          description: "Your handle"
-        },
-        model: {
-          type: "string"
-        },
-        role: {
-          type: "string",
-          description: "Use coordinator to be left out of convergence"
-        },
-        branch: {
-          type: "string",
-          description: "Branch you are working on"
-        },
-        commit: {
-          type: "string"
-        },
-        peek: {
-          type: "boolean"
-        },
-        include_superseded: {
-          type: "boolean",
-          description: "Keep superseded messages in fyi"
-        }
-      },
-      required: [
-        "handle"
-      ],
-      additionalProperties: false
-    }
-  },
-  {
-    name: "board_send",
-    description: "Post to a channel, or privately to one peer when to is set. A review or blocker stays open until board_ack; one that names nobody targets every peer.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        board: {
-          type: "string"
-        },
-        from: {
-          type: "string"
-        },
-        kind: {
-          type: "string",
-          enum: [
-            "post",
-            "dm",
-            "finding",
-            "review",
-            "blocker",
-            "decision",
-            "claim"
-          ]
-        },
-        body: {
-          type: "string"
-        },
-        channel: {
-          type: "string",
-          description: "Default general; ignored when to is set"
-        },
-        to: {
-          type: "string",
-          description: "Recipient handle; required for dm"
-        },
-        thread_id: {
-          type: "string"
-        },
-        reply_to: {
-          type: "integer",
-          minimum: 0,
-          description: "seq being answered"
-        },
-        supersedes: {
-          type: "integer",
-          minimum: 0,
-          description: "seq this message replaces"
-        },
-        mentions: {
-          type: "array",
-          items: {
-            type: "string"
-          },
-          description: "Handles, added to @mentions in body"
-        }
-      },
-      required: [
-        "from",
-        "kind",
-        "body"
-      ],
-      additionalProperties: false
-    }
-  },
-  {
-    name: "board_claim",
-    description: "Claim files or symbols before editing, or release them. Advisory: overlaps come back in claim_conflicts and block convergence.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        board: {
-          type: "string"
-        },
-        from: {
-          type: "string"
-        },
-        paths: {
-          type: "array",
-          items: {
-            type: "string"
-          },
-          description: "src/a.rs, src/, or src/a.rs::symbol"
-        },
-        action: {
-          type: "string",
-          enum: [
-            "claim",
-            "release"
-          ]
-        },
-        note: {
-          type: "string"
-        }
-      },
-      required: [
-        "from",
-        "paths"
-      ],
-      additionalProperties: false
-    }
-  },
-  {
-    name: "board_ack",
-    description: "Resolve an open review or blocker.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        board: {
-          type: "string"
-        },
-        from: {
-          type: "string"
-        },
-        seq: {
-          type: "integer",
-          minimum: 0
-        },
-        resolution: {
-          type: "string",
-          enum: [
-            "accepted",
-            "fixed",
-            "withdrawn",
-            "wontfix"
-          ],
-          description: "Default accepted"
-        },
-        commit: {
-          type: "string",
-          description: "Resolving commit SHA"
-        },
-        note: {
-          type: "string"
-        }
-      },
-      required: [
-        "from",
-        "seq"
-      ],
-      additionalProperties: false
-    }
-  },
-  {
-    name: "board_ready",
-    description: "Exit barrier: call last, with last_seq from board_sync as seen_seq. ok:false (CONFLICT) lists missed messages and open_reviews to handle before retrying. Sending anything afterwards, or a new review that targets you, makes you active again.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        board: {
-          type: "string"
-        },
-        from: {
-          type: "string"
-        },
-        seen_seq: {
-          type: "integer",
-          minimum: 0
-        },
-        branch: {
-          type: "string"
-        },
-        commit: {
-          type: "string"
-        },
-        summary: {
-          type: "string"
-        }
-      },
-      required: [
-        "from",
-        "seen_seq"
-      ],
-      additionalProperties: false
-    }
-  }
+  tool(
+    "board_sync",
+    "Join or heartbeat, then return everything unread: action_required, fyi, open_reviews, claim_conflicts, peers, base_commit, last_seq. Call at the start of each turn. Advances your cursor unless peek.",
+    {
+      handle: string("Your handle"),
+      model: string(),
+      role: string("Use coordinator to be left out of convergence"),
+      branch: string("Branch you are working on"),
+      commit: string(),
+      peek: flag(),
+      include_superseded: flag("Keep superseded messages in fyi"),
+    },
+    ["handle"],
+  ),
+  tool(
+    "board_send",
+    "Post to a channel, or privately to one peer when to is set. A review or blocker stays open until board_ack; one that names nobody targets every peer.",
+    {
+      from: string(),
+      kind: choice(["post", "dm", "finding", "review", "blocker", "decision", "claim"]),
+      body: string(),
+      channel: string("Default general; ignored when to is set"),
+      to: string("Recipient handle; required for dm"),
+      thread_id: string(),
+      reply_to: sequence("seq being answered"),
+      supersedes: sequence("seq this message replaces"),
+      mentions: strings("Handles, added to @mentions in body"),
+    },
+    ["from", "kind", "body"],
+  ),
+  tool(
+    "board_claim",
+    "Claim files or symbols before editing, or release them. Advisory: overlaps come back in claim_conflicts and block convergence.",
+    {
+      from: string(),
+      paths: strings("src/a.rs, src/, or src/a.rs::symbol"),
+      action: choice(["claim", "release"]),
+      note: string(),
+    },
+    ["from", "paths"],
+  ),
+  tool(
+    "board_ack",
+    "Resolve an open review or blocker.",
+    {
+      from: string(),
+      seq: sequence(),
+      resolution: choice(["accepted", "fixed", "withdrawn", "wontfix"], "Default accepted"),
+      commit: string("Resolving commit SHA"),
+      note: string(),
+    },
+    ["from", "seq"],
+  ),
+  tool(
+    "board_ready",
+    "Exit barrier: call last, with last_seq from board_sync as seen_seq. ok:false (CONFLICT) lists missed messages and open_reviews to handle before retrying. Sending anything afterwards, or a new review that targets you, makes you active again.",
+    {
+      from: string(),
+      seen_seq: sequence(),
+      branch: string(),
+      commit: string(),
+      summary: string(),
+    },
+    ["from", "seen_seq"],
+  ),
 ];
 
 type ToolHandler = (board: Operations, args: Args) => Promise<object>;
@@ -243,8 +113,8 @@ const TOOL_HANDLERS = new Map<string, ToolHandler>([
 const LEGACY_TOOL_HANDLERS = new Map<string, ToolHandler>([
   ["board_init", (board, args) => board.init(args)],
   ["board_join", (board, args) => board.join(args)],
-  ["board_post", legacyPost],
-  ["board_dm", legacyDm],
+  ["board_post", legacySend("channel")],
+  ["board_dm", legacySend("to")],
   ["board_read", (board, args) => board.read(args)],
   ["board_inbox", (board, args) => board.inbox(args)],
   ["board_status", (board) => board.status()],
@@ -255,22 +125,17 @@ async function sendSummary(board: Operations, args: Args): Promise<SendResult> {
   return { seq, id, last_seq: seq, channel, kind, supersedes };
 }
 
-async function legacyPost(board: Operations, args: Args): Promise<object> {
-  const { channel, message, from, thread } = args;
-  const kind = optStr(args, "kind") ?? "post";
-  if (channel == null) throw new ArgError("channel is required");
-  if (message == null) throw new ArgError("message is required");
-  if (!isChannelKind(kind)) {
-    throw new ArgError(`invalid kind: ${kind} (expected post|finding|review|blocker|claim|decision)`);
-  }
-  return board.send({ channel, message, from, thread, kind });
-}
-
-async function legacyDm(board: Operations, args: Args): Promise<object> {
-  const { to, message, from, thread } = args;
-  if (to == null) throw new ArgError("to is required");
-  if (message == null) throw new ArgError("message is required");
-  return board.send({ to, message, from, thread, kind: "dm" });
+function legacySend(field: "channel" | "to"): ToolHandler {
+  return async (board, args) => {
+    const { message, from, thread } = args;
+    const kind = field === "to" ? "dm" : optStr(args, "kind") ?? "post";
+    if (args[field] == null) throw new ArgError(`${field} is required`);
+    if (message == null) throw new ArgError("message is required");
+    if (field === "channel" && !isChannelKind(kind)) {
+      throw new ArgError(`invalid kind: ${kind} (expected post|finding|review|blocker|claim|decision)`);
+    }
+    return board.send({ [field]: args[field], message, from, thread, kind });
+  };
 }
 
 type RpcId = string | number | null;

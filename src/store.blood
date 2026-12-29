@@ -116,14 +116,14 @@ fn ensure_board_unlocked(root_dir: str, board_id: str, title: Option<str>, base_
     board
 }
 
-fn read_agents_unlocked(root_dir: str, board_id: str) -> Vec<Agent>
+fn read_array_unlocked<T: std.Json>(path: str) -> Vec<T>
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let raw = read_text_opt(agents_path(root_dir, board_id))?
-    if raw.trim().is_empty() { return Vec.new<Agent>() }
+    let raw = read_text_opt(path)?
+    if raw.trim().is_empty() { return Vec.new<T>() }
     try {
-        std.json.decode<Vec<Agent>>(raw)?
+        std.json.decode<Vec<T>>(raw)?
     } catch {
-        std.json.Bad { .. } => Vec.new<Agent>()
+        std.json.Bad { .. } => Vec.new<T>()
     }
 }
 
@@ -132,37 +132,9 @@ fn write_agents_unlocked(root_dir: str, board_id: str, agents: Vec<Agent>)
     std.sys.Fs.write_atomic(agents_path(root_dir, board_id), "${std.json.encode(agents)}\n")?
 }
 
-fn read_cursors_unlocked(root_dir: str, board_id: str) -> Vec<Cursor>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let raw = read_text_opt(cursors_path(root_dir, board_id))?
-    if raw.trim().is_empty() { return Vec.new<Cursor>() }
-    try {
-        std.json.decode<Vec<Cursor>>(raw)?
-    } catch {
-        std.json.Bad { .. } => Vec.new<Cursor>()
-    }
-}
-
 fn write_cursors_unlocked(root_dir: str, board_id: str, cursors: Vec<Cursor>)
     needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write_atomic(cursors_path(root_dir, board_id), "${std.json.encode(cursors)}\n")?
-}
-
-fn read_messages_unlocked(root_dir: str, board_id: str) -> Vec<Message>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let raw = read_text_opt(events_path(root_dir, board_id))?
-    let msgs = Vec.new<Message>()
-    for line in raw.lines() {
-        let trimmed = line.trim()
-        if trimmed.is_empty() { continue }
-        try {
-            let msg = std.json.decode<Message>(trimmed)?
-            msgs.push(msg)
-        } catch {
-            std.json.Bad { .. } => continue
-        }
-    }
-    msgs
 }
 
 fn read_claims_unlocked(root_dir: str, board_id: str) -> Vec<Claim>
@@ -177,14 +149,14 @@ fn read_claims_unlocked(root_dir: str, board_id: str) -> Vec<Claim>
     }
 }
 
-fn read_trace_unlocked(root_dir: str, board_id: str) -> Vec<TraceEvent>
+fn read_lines_unlocked<T: std.Json>(path: str) -> Vec<T>
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let events = Vec.new<TraceEvent>()
-    for line in read_text_opt(trace_path(root_dir, board_id))?.lines() {
+    let events = Vec.new<T>()
+    for line in read_text_opt(path)?.lines() {
         let trimmed = line.trim()
         if trimmed.is_empty() { continue }
         try {
-            events.push(std.json.decode<TraceEvent>(trimmed)?)
+            events.push(std.json.decode<T>(trimmed)?)
         } catch {
             std.json.Bad { .. } => continue
         }
@@ -199,9 +171,9 @@ fn ensure_trace_unlocked(root_dir: str, board_id: str)
     let path = trace_path(root_dir, board_id)
     if std.sys.Fs.exists(path)? { return }
     let seed = reconstruct_trace(
-        annotate_messages(read_messages_unlocked(root_dir, board_id)?),
-        read_agents_unlocked(root_dir, board_id)?,
-        read_cursors_unlocked(root_dir, board_id)?,
+        annotate_messages(read_lines_unlocked<Message>(events_path(root_dir, board_id))?),
+        read_array_unlocked<Agent>(agents_path(root_dir, board_id))?,
+        read_array_unlocked<Cursor>(cursors_path(root_dir, board_id))?,
     )
     let out = ""
     for event in seed { out.push("${std.json.encode(event)}\n") }
@@ -248,7 +220,7 @@ fn patched_agent(agent: Agent, patch: AgentPatch, ts: str) -> Agent {
 /// Heartbeats an agent that has already joined. Unknown handles are left unregistered.
 fn touch_agent_unlocked(root_dir: str, board_id: str, handle: str, patch: AgentPatch)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let agents = read_agents_unlocked(root_dir, board_id)?
+    let agents = read_array_unlocked<Agent>(agents_path(root_dir, board_id))?
     let ts = now_rfc3339()
     for i in 0..agents.len() {
         if agents[i].handle == handle {
@@ -263,8 +235,8 @@ fn touch_agent_unlocked(root_dir: str, board_id: str, handle: str, patch: AgentP
 /// reporting convergence before they next read it.
 fn reopen_targets_unlocked(root_dir: str, board_id: str, msg: Message)
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
-    let agents = read_agents_unlocked(root_dir, board_id)?
+    let all = annotate_messages(read_lines_unlocked<Message>(events_path(root_dir, board_id))?)
+    let agents = read_array_unlocked<Agent>(agents_path(root_dir, board_id))?
     let changed = false
     for i in 0..agents.len() {
         if agents[i].status == "ready" && review_targets(msg, agents[i].handle, all) {
@@ -277,7 +249,7 @@ fn reopen_targets_unlocked(root_dir: str, board_id: str, msg: Message)
 
 fn register_agent_unlocked(root_dir: str, board_id: str, handle: str, patch: AgentPatch) -> Agent
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let agents = read_agents_unlocked(root_dir, board_id)?
+    let agents = read_array_unlocked<Agent>(agents_path(root_dir, board_id))?
     let ts = now_rfc3339()
     for i in 0..agents.len() {
         if agents[i].handle == handle {
@@ -307,7 +279,7 @@ fn status_after_reading(surfaced_action: bool) -> Option<str> {
 
 fn set_cursor_unlocked(root_dir: str, board_id: str, handle: str, last_seq: u64)
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let cursors = read_cursors_unlocked(root_dir, board_id)?
+    let cursors = read_array_unlocked<Cursor>(cursors_path(root_dir, board_id))?
     let updated = Vec.new<Cursor>()
     let found = false
     for c in cursors {
@@ -429,7 +401,7 @@ fn store_ack(
     let lock_fd = open_board_lock(root_dir, board_id)?
     defer std.sys.Fs.close_quiet(move lock_fd)
     let channel: Option<str> = .None
-    for msg in read_messages_unlocked(root_dir, board_id)? {
+    for msg in read_lines_unlocked<Message>(events_path(root_dir, board_id))? {
         if msg.seq == seq { channel = .Some(msg.channel.clone()) }
     }
     let .Some(target_channel) = channel else { fail UnknownSeq { seq } }
@@ -442,7 +414,7 @@ fn store_ack(
         resolution: .Some(resolution.clone()),
         commit: commit.clone(),
     })?
-    let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
+    let all = annotate_messages(read_lines_unlocked<Message>(events_path(root_dir, board_id))?)
     AckResult {
         seq,
         ack_seq: ack.seq,
@@ -504,7 +476,7 @@ fn store_read(
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let lock_fd = open_board_lock(root_dir, board_id)?
     defer std.sys.Fs.close_quiet(move lock_fd)
-    let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
+    let all = annotate_messages(read_lines_unlocked<Message>(events_path(root_dir, board_id))?)
     let name = normalize_channel(channel)
     let matched = Vec.new<Message>()
     for msg in all {
@@ -532,8 +504,8 @@ fn store_inbox(
     let lock_fd = open_board_lock(root_dir, board_id)?
     defer std.sys.Fs.close_quiet(move lock_fd)
     ensure_trace_unlocked(root_dir, board_id)?
-    let cursor_before = cursor_for(read_cursors_unlocked(root_dir, board_id)?, handle)
-    let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
+    let cursor_before = cursor_for(read_array_unlocked<Cursor>(cursors_path(root_dir, board_id))?, handle)
+    let all = annotate_messages(read_lines_unlocked<Message>(events_path(root_dir, board_id))?)
     let unread = Vec.new<Message>()
     let surfaced_action = false
     for msg in all {
@@ -572,8 +544,8 @@ fn store_sync(
     defer std.sys.Fs.close_quiet(move lock_fd)
     let board = ensure_board_unlocked(root_dir, board_id, .None, .None)?
     ensure_trace_unlocked(root_dir, board_id)?
-    let cursor_before = cursor_for(read_cursors_unlocked(root_dir, board_id)?, handle)
-    let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
+    let cursor_before = cursor_for(read_array_unlocked<Cursor>(cursors_path(root_dir, board_id))?, handle)
+    let all = annotate_messages(read_lines_unlocked<Message>(events_path(root_dir, board_id))?)
     let action_required = Vec.new<Message>()
     let fyi = Vec.new<Message>()
     let superseded_omitted: u64 = 0
@@ -602,9 +574,9 @@ fn store_sync(
     for conflict in find_claim_conflicts(read_claims_unlocked(root_dir, board_id)?) {
         if conflict.holders.contains(handle) { own_conflicts.push(conflict.clone()) }
     }
-    let cursors = read_cursors_unlocked(root_dir, board_id)?
+    let cursors = read_array_unlocked<Cursor>(cursors_path(root_dir, board_id))?
     let peers = Vec.new<Peer>()
-    for a in read_agents_unlocked(root_dir, board_id)? {
+    for a in read_array_unlocked<Agent>(agents_path(root_dir, board_id))? {
         peers.push(Peer {
             handle: a.handle.clone(),
             role: a.role.clone(),
@@ -634,9 +606,9 @@ fn store_sync(
 fn load_status_unlocked(root_dir: str, board_id: str) -> BoardStatus
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let board = ensure_board_unlocked(root_dir, board_id, .None, .None)?
-    let agents = read_agents_unlocked(root_dir, board_id)?
-    let cursors = read_cursors_unlocked(root_dir, board_id)?
-    let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
+    let agents = read_array_unlocked<Agent>(agents_path(root_dir, board_id))?
+    let cursors = read_array_unlocked<Cursor>(cursors_path(root_dir, board_id))?
+    let all = annotate_messages(read_lines_unlocked<Message>(events_path(root_dir, board_id))?)
     let claims = read_claims_unlocked(root_dir, board_id)?
     build_status(board, agents, cursors, all, claims)
 }
@@ -662,7 +634,7 @@ fn store_ready(
     defer std.sys.Fs.close_quiet(move lock_fd)
     let _ = ensure_board_unlocked(root_dir, board_id, .None, .None)?
     ensure_trace_unlocked(root_dir, board_id)?
-    let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
+    let all = annotate_messages(read_lines_unlocked<Message>(events_path(root_dir, board_id))?)
     let last_seq = max_seq(all)
     let missed = Vec.new<Message>()
     let fyi = Vec.new<Message>()
@@ -685,7 +657,7 @@ fn store_ready(
         })?
         // A seen_seq past the end of the board must not hide messages that do not exist yet.
         let seen = std.num.min(seen_seq, last_seq)
-        if seen > cursor_for(read_cursors_unlocked(root_dir, board_id)?, handle) {
+        if seen > cursor_for(read_array_unlocked<Cursor>(cursors_path(root_dir, board_id))?, handle) {
             set_cursor_unlocked(root_dir, board_id, handle, seen)?
         }
         converged = load_status_unlocked(root_dir, board_id)?.converged
@@ -714,13 +686,13 @@ fn store_export_trace(root_dir: str, board_id: str, peer: Option<str>) -> TraceE
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let lock_fd = open_board_lock(root_dir, board_id)?
     defer std.sys.Fs.close_quiet(move lock_fd)
-    let agents = read_agents_unlocked(root_dir, board_id)?
+    let agents = read_array_unlocked<Agent>(agents_path(root_dir, board_id))?
     let subject = peer.clone() ?? default_trace_peer(agents)
-    let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
+    let all = annotate_messages(read_lines_unlocked<Message>(events_path(root_dir, board_id))?)
     let events = if std.sys.Fs.exists(trace_path(root_dir, board_id))? {
-        merge_unjournaled(read_trace_unlocked(root_dir, board_id)?, all)
+        merge_unjournaled(read_lines_unlocked<TraceEvent>(trace_path(root_dir, board_id))?, all)
     } else {
-        reconstruct_trace(all, agents, read_cursors_unlocked(root_dir, board_id)?)
+        reconstruct_trace(all, agents, read_array_unlocked<Cursor>(cursors_path(root_dir, board_id))?)
     }
     project_trace(events, all, subject)
 }

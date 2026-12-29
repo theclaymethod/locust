@@ -186,36 +186,26 @@ fn handle_legacy_mcp_tool(root_dir: str, board_id: str, name: str, args: std.jso
         })?
         return mcp_tool_ok(std.json.encode(agent))
     }
-    if name == "board_post" {
-        let channel = if json_str(args, "channel") is .Some(c) { c } else {
-            return mcp_tool_err("channel is required")
-        }
+    if name == "board_post" || name == "board_dm" {
+        let dm = name == "board_dm"
+        let field = if dm { "to" } else { "channel" }
+        let .Some(target) = json_str(args, field) else { return mcp_tool_err("$field is required") }
         let body = if json_str(args, "message") is .Some(m) { m } else {
             return mcp_tool_err("message is required")
         }
         let from = if json_str(args, "from") is .Some(f) { f } else {
             return mcp_tool_err("from is required")
         }
-        let kind = json_str(args, "kind") ?? "post"
-        if !is_channel_kind(kind) {
+        let kind = if dm { "dm" } else { json_str(args, "kind") ?? "post" }
+        if !dm && !is_channel_kind(kind) {
             return mcp_tool_err("invalid kind: $kind (expected post|finding|review|blocker|claim|decision)")
         }
         let thread_id = json_str(args, "thread")
-        let msg = store_send(root_dir, board_id, Draft { channel, thread_id, from, kind, body })?
-        return mcp_tool_ok(std.json.encode(msg))
-    }
-    if name == "board_dm" {
-        let to = if json_str(args, "to") is .Some(t) { t } else {
-            return mcp_tool_err("to is required")
-        }
-        let body = if json_str(args, "message") is .Some(m) { m } else {
-            return mcp_tool_err("message is required")
-        }
-        let from = if json_str(args, "from") is .Some(f) { f } else {
-            return mcp_tool_err("from is required")
-        }
-        let thread_id = json_str(args, "thread")
-        let msg = store_send(root_dir, board_id, Draft { channel: "dm", dm_to: .Some(to), thread_id, from, kind: "dm", body })?
+        let msg = store_send(root_dir, board_id, Draft {
+            channel: if dm { "dm" } else { target.clone() },
+            dm_to: if dm { .Some(target) } else { .None },
+            thread_id, from, kind, body,
+        })?
         return mcp_tool_ok(std.json.encode(msg))
     }
     if name == "board_read" {
