@@ -1,6 +1,6 @@
 import type { Env } from "./board_do";
 import type { BoardStatus, ClaimConflict, Message, ReadyResult } from "./model";
-import { isValidId } from "./model";
+import { isCoordinator, isDecision, isValidId } from "./model";
 import { ArgError, openBoard } from "./operations";
 import type { Args, Operations } from "./operations";
 
@@ -104,6 +104,10 @@ export function openTaskBoard(env: Env, taskId: string): { taskId: string; board
   return { taskId: boardId, boardId, board: openBoard(env, boardId) };
 }
 
+function tableCell(value: string | null): string {
+  return (value ?? "-").replace(/\s+/g, " ").trim().replace(/\\/g, "\\\\").replace(/\|/g, "\\|");
+}
+
 function formatMirrorLine(msg: Message): string {
   const tags: string[] = [`#${msg.seq}`, `[${msg.kind}]`];
   if (msg.channel !== "general" && msg.channel !== "dm") tags.push(`#${msg.channel}`);
@@ -113,7 +117,8 @@ function formatMirrorLine(msg: Message): string {
   if (msg.superseded_by !== null) tags.push(`superseded_by:#${msg.superseded_by}`);
   if (msg.resolved_by_seq !== null) tags.push(`resolved_by:#${msg.resolved_by_seq}`);
   const body = msg.body.replace(/\s+/g, " ").trim();
-  const clipped = body.length > 220 ? `${body.slice(0, 217)}...` : body;
+  const chars = Array.from(body);
+  const clipped = chars.length > 220 ? `${chars.slice(0, 217).join("")}...` : body;
   return `- **${msg.from}** ${tags.join(" ")}: ${clipped}`;
 }
 
@@ -127,6 +132,8 @@ export function projectCardMirror(
   messages: readonly Message[],
   sinceSeq: number,
 ): CardMirrorBatch {
+  if (taskBoardId(taskId) !== boardId || taskId !== boardId) throw new ArgError("task_id must match board_id");
+  if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0) throw new ArgError("since must be a non-negative integer");
   const events: CardMirrorEvent[] = [];
   let lastSeq = 0;
   let omittedPrivateDms = 0;
@@ -138,7 +145,7 @@ export function projectCardMirror(
       omittedPrivateDms += 1;
       continue;
     }
-    if (!MIRRORED_KINDS.has(msg.kind)) continue;
+    if (!MIRRORED_KINDS.has(msg.kind) && !isDecision(msg)) continue;
     events.push({
       seq: msg.seq,
       id: msg.id,
@@ -175,12 +182,14 @@ export function projectCardMirror(
  * to invoke `ctx.task.deliver`. Pure projection over `BoardStatus` with zero schema drift.
  */
 export function evaluateDeliveryReadiness(taskId: string, status: BoardStatus): TaskDeliveryReadiness {
+  if (taskBoardId(taskId) !== status.board.id || taskId !== status.board.id) {
+    throw new ArgError("task_id must match board_id");
+  }
   const blocking: string[] = [];
   const mergeTable: PeerDeliverable[] = [];
 
   for (const agent of status.agents) {
-    const isCoordinator = agent.role.toLowerCase() === "coordinator";
-    if (isCoordinator) {
+    if (isCoordinator(agent.role)) {
       if (agent.open_review_count > 0) {
         blocking.push(`coordinator '${agent.handle}' holds ${agent.open_review_count} open review(s)`);
       }
@@ -217,9 +226,10 @@ export function evaluateDeliveryReadiness(taskId: string, status: BoardStatus): 
     blocking.push(`unresolved claim conflict(s): ${paths}`);
   }
 
+  if (!status.converged && blocking.length === 0) blocking.push("board has not converged");
   const readyToDeliver = status.converged && blocking.length === 0;
   const activeDecisions = status.decisions
-    .filter((d) => d.superseded_by === null)
+    .filter((d) => d.dm_to === null && d.superseded_by === null)
     .map((d) => ({ seq: d.seq, from: d.from, body: d.body, ts: d.ts }));
 
   let deliverPayload: ContextDeliverPayload | null = null;
@@ -231,7 +241,7 @@ export function evaluateDeliveryReadiness(taskId: string, status: BoardStatus): 
       "|---|---|---|---|---|",
       ...mergeTable.map(
         (p) =>
-          `| ${p.handle} | ${p.role} | ${p.branch ?? "-"} | ${p.commit ?? "-"} | ${(p.summary ?? "-").replace(/\|/g, "\\|")} |`,
+          `| ${[p.handle, p.role, p.branch, p.commit, p.summary].map(tableCell).join(" | ")} |`,
       ),
     ];
     if (activeDecisions.length > 0) {

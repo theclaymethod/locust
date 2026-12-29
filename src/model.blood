@@ -482,7 +482,7 @@ fn build_status(board: Board, agents: Vec<Agent>, cursors: Vec<Cursor>, all: Vec
     for msg in all {
         if msg.dm_to.is_some() { dm_count += 1 }
         if msg.kind == "blocker" { blockers.push(msg.clone()) }
-        if msg.kind == "decision" { decisions.push(msg.clone()) }
+        if msg.dm_to.is_none() && is_decision(msg) { decisions.push(msg.clone()) }
         if is_open_review(msg) { open_reviews.push(msg.clone()) }
     }
 

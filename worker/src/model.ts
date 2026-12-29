@@ -274,7 +274,7 @@ export function reviewTargets(msg: Message, handle: string, log: Log): boolean {
   return respondsTo(msg, handle, log);
 }
 
-function isDecision(msg: Message): boolean {
+export function isDecision(msg: Message): boolean {
   return msg.kind === "decision" || normalizeChannel(msg.channel) === "decisions";
 }
 
@@ -317,7 +317,7 @@ export function findClaimConflicts(claims: Claim[]): ClaimConflict[] {
   });
 }
 
-function isCoordinator(role: string): boolean {
+export function isCoordinator(role: string): boolean {
   return asciiLower(role.trim()) === "coordinator";
 }
 
@@ -370,7 +370,7 @@ export function buildStatus(board: Board, agents: Agent[], cursors: Cursors, log
     last_seq: log.lastSeq,
     agents: roster,
     blockers: messages.filter((msg) => msg.kind === "blocker"),
-    decisions: messages.filter((msg) => msg.kind === "decision"),
+    decisions: messages.filter((msg) => msg.dm_to === null && isDecision(msg)),
     base_commit: board.base_commit,
     post_count: messages.length - dmCount,
     dm_count: dmCount,

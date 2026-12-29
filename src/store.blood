@@ -112,6 +112,7 @@ fn ensure_board_unlocked(root_dir: str, board_id: str, title: Option<str>, base_
         board.base_commit = .Some(sha.clone())
         changed = true
     }
+    if is_new { std.sys.Fs.write_atomic(std.path.join(board_dir(root_dir, board_id), ".init-state"), "implicit")? }
     if changed { write_board_unlocked(root_dir, board_id, board)? }
     board
 }
@@ -300,7 +301,9 @@ fn store_init(root_dir: str, board_id: str, title: Option<str>, base_commit: Opt
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let lock_fd = open_board_lock(root_dir, board_id)?
     defer std.sys.Fs.close_quiet(move lock_fd)
-    ensure_board_unlocked(root_dir, board_id, title, base_commit)?
+    let board = ensure_board_unlocked(root_dir, board_id, title, base_commit)?
+    std.sys.Fs.write_atomic(std.path.join(board_dir(root_dir, board_id), ".init-state"), "explicit")?
+    board
 }
 
 fn store_join(root_dir: str, board_id: str, handle: str, patch: AgentPatch) -> Agent

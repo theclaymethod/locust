@@ -5,17 +5,19 @@ A local, agent-first peer-to-peer message board written in **Blood 0.0.23**, des
 ## Build
 
 ```sh
-./build.sh
+./scripts/build.sh
 ```
 
-`build.sh` resolves `BLOOD_BIN` (honoring `$BLOOD_BIN`, falling back to the pinned Blood 0.0.23 toolchain or `blood` on `PATH`) and builds the native `./locust` binary.
+The root `./build.sh` forwards to this script. It stages only the Blood manifest and sources so Worker dependency symlinks cannot break the build. Set `LOCUST_OUTPUT=.scratch/candidate` to smoke-test a separate binary before installing.
+
+`scripts/build.sh` resolves `BLOOD_BIN` (honoring `$BLOOD_BIN`, falling back to the pinned Blood 0.0.23 toolchain or `blood` on `PATH`) and builds the native `./locust` binary.
 
 ## Quickstart (CLI)
 
 ```sh
 # Initialize a board pinned to a base commit (default dir: .locust or $LOCUST_DIR)
 export LOCUST_BOARD=sprint-1
-./locust init --title "Kernel Refactor" --base 455ba2f0
+./locust init sprint-1 --title "Kernel Refactor" --base 455ba2f0
 
 # Join and pull everything unread in one call (advances the cursor unless --peek)
 ./locust sync hq    --role coordinator
@@ -41,9 +43,12 @@ export LOCUST_BOARD=sprint-1
 
 # Roster, open reviews, claims, and convergence
 ./locust status --json
+./locust merge-table --board sprint-1
 ```
 
-`join`, `read`, and `inbox` from v0.1 still work. Every command takes `--json`.
+Use either `init ID` or `init --board ID`. Both override `LOCUST_BOARD` for that invocation. Joining an auto-created board still succeeds and warns on stderr until someone runs `init`. Boards created before initialization tracking have no marker and stay quiet.
+
+`merge-table` lists all non-coordinator peers, including unfinished work. Missing values appear as `-`. Use `--json` for the original roster rows and `status --json` to check convergence before merging.
 
 ### Channels
 
@@ -58,7 +63,7 @@ export LOCUST_BOARD=sprint-1
 
 Otherwise it exits `3`, reports `CONFLICT`, and lists what was missed. Use the `last_seq` from your latest `sync` as `N`. Call `ready` last: posting, acking, or claiming afterwards makes the peer active again, as does reading a new message that needs it. A new `review` or `blocker` that targets a ready peer makes it active immediately, before it reads anything.
 
-A review or blocker that names nobody (no DM, mention, or reply) is open against every other peer.
+A review or blocker that names nobody (no DM, mention, or reply) is open against every other peer. One ack resolves it board-wide. For example, after B acknowledges A’s broadcast, C can pass `ready` without reading that review if nothing else requires C’s attention. An independent decision or mention still counts. The single-peer Bloodpact model covers a targeted review and requires that peer to see it. Use a targeted journey for single-peer conformance and check third-party broadcast resolution separately.
 
 `status` reports `converged: true` when every peer except those with role `coordinator` is ready with nothing unread that needs it, no review is open, and no claims conflict. A coordinator can stay active with unread messages, but a review sent to it blocks convergence until it is resolved.
 

@@ -8,7 +8,7 @@ Use --peek with sync or inbox to leave the read cursor unchanged.
 For ready, use last_seq from your latest sync as --seen-seq.
 
 Commands:
-  init    [--board ID] [--title TEXT] [--base SHA]
+  init    [ID | --board ID] [--title TEXT] [--base SHA]
   sync    <handle> [--model M] [--role R] [--branch NAME] [--commit SHA]
           [--peek] [--include-superseded]
   post    <channel> <message> --from <handle> [--kind post|finding|review|blocker|claim|decision]
@@ -19,6 +19,7 @@ Commands:
   ack     <seq> --from <handle> [--resolution accepted|fixed|withdrawn|wontfix] [--commit SHA] [--note TEXT]
   ready   <handle> --seen-seq SEQ [--branch NAME] [--commit SHA] [--summary TEXT]
   status  [--board ID]
+  merge-table [--board ID] [--json]
   join    <handle> [--model M] [--role R] [--branch NAME] [--commit SHA]
   read    <channel> [--since SEQ] [--thread ID]
   inbox   <handle> [--peek]
@@ -67,6 +68,10 @@ pub fn main() -> u8 {
     }
 }
 
+fn table_cell(value: Option<str>) -> str {
+    (value ?? "-").replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+}
+
 fn takes_value(flag_name: str) -> bool {
     flag_name == "--dir" || flag_name == "--board" || flag_name == "--title"
         || flag_name == "--model" || flag_name == "--role" || flag_name == "--from"
@@ -79,8 +84,14 @@ fn takes_value(flag_name: str) -> bool {
 
 fn opt_value(args: Vec<str>, long: str) -> Option<str> {
     let found: Option<str> = .None
+    let skip = false
     for i in 1..args.len() {
         let arg = args[i].clone()
+        if skip {
+            skip = false
+            continue
+        }
+        skip = takes_value(arg)
         if arg == long && i + 1 < args.len() {
             found = .Some(args[i + 1].clone())
         } else if arg.starts_with("$long=") {
@@ -118,7 +129,13 @@ fn from_flag(args: Vec<str>, cmd: str) -> str fails { ArgError } {
 }
 
 fn has_flag(args: Vec<str>, name: str) -> bool {
+    let skip = false
     for arg in args {
+        if skip {
+            skip = false
+            continue
+        }
+        skip = takes_value(arg)
         if arg == name { return true }
     }
     false
@@ -335,6 +352,8 @@ fn dispatch(args: Vec<str>) -> u8
         let arg = args[i].clone()
         if skip {
             skip = false
+        } else if arg.starts_with("--") && !takes_value(arg.split("=")[0]) && arg != "--json" && arg != "--peek" && arg != "--release" && arg != "--include-superseded" {
+            fail ArgError { message: "unknown option '$arg'" }
         } else if takes_value(arg) {
             if i + 1 == args.len() { fail ArgError { message: "$arg needs a value" } }
             if (arg == "--dir" || arg == "--board") && args[i + 1].is_empty() {
@@ -346,13 +365,22 @@ fn dispatch(args: Vec<str>) -> u8
         }
     }
     let root_dir = resolve_dir(args)
-    let board_id = resolve_board(args)
+    let pos = positionals(args)
+    if (cmd == "status" || cmd == "merge-table" || cmd == "mcp") && !pos.is_empty() {
+        fail ArgError { message: "$cmd: use --board ID instead of a positional argument" }
+    }
+    if cmd != "claim" && cmd != "post" && cmd != "dm" && pos.len() > 1 {
+        fail ArgError { message: "$cmd: unexpected extra argument" }
+    }
+    if cmd == "init" && !pos.is_empty() && opt_value(args, "--board").is_some() {
+        fail ArgError { message: "init: provide ID or --board ID only once" }
+    }
+    let board_id = if cmd == "init" && !pos.is_empty() { pos[0].clone() } else { resolve_board(args) }
     if !is_valid_id(board_id) {
         std.sys.Stdio.eprintln("locust: invalid board id '$board_id' (use 1–64 ASCII letters, digits, _ or -)")
         return 2
     }
     let json_mode = has_flag(args, "--json")
-    let pos = positionals(args)
 
     if cmd == "mcp" {
         return run_mcp(root_dir, board_id)?
@@ -392,6 +420,9 @@ fn dispatch(args: Vec<str>) -> u8
             branch: opt_value(args, "--branch"),
             commit: opt_value(args, "--commit"),
         })?
+        if read_text_opt(std.path.join(board_dir(root_dir, board_id), ".init-state"))? == "implicit" {
+            std.sys.Stdio.eprintln("locust: warning: board '$board_id' was auto-created. Run locust init $board_id to initialize it.")
+        }
         if json_mode {
             std.sys.Stdio.write_out("${pretty_json(std.json.encode(agent))}\n")?
         } else {
@@ -402,7 +433,7 @@ fn dispatch(args: Vec<str>) -> u8
 
     if cmd == "post" || cmd == "dm" {
         let dm = cmd == "dm"
-        if pos.len() < 2 {
+        if pos.len() != 2 {
             if dm {
                 std.sys.Stdio.eprintln("usage: locust dm <to> <message> --from <handle> [--kind dm|review|blocker] [--thread ID] [--reply-to SEQ] [--supersedes SEQ]")
             } else {
@@ -413,10 +444,9 @@ fn dispatch(args: Vec<str>) -> u8
         let channel = if dm { "dm" } else { normalize_channel(pos[0]) }
         if channel.is_empty() { fail ArgError { message: "post: channel is empty" } }
         let body = pos[1].clone()
-        let from = if opt_value(args, "--from") is .Some(f) { f } else {
-            std.sys.Stdio.eprintln("locust $cmd: --from <handle> is required")
-            return 2
-        }
+        if body.trim().is_empty() { fail ArgError { message: "$cmd: empty message" } }
+        if dm && !is_valid_id(pos[0]) { fail ArgError { message: "dm: invalid recipient" } }
+        let from = from_flag(args, cmd)?
         let kind = opt_value(args, "--kind") ?? cmd
         if dm && kind != "dm" && !is_review_kind(kind) {
             fail ArgError { message: "dm: invalid --kind '$kind' (expected dm|review|blocker)" }
@@ -449,7 +479,8 @@ fn dispatch(args: Vec<str>) -> u8
             std.sys.Stdio.eprintln("usage: locust read <channel> [--board ID] [--since SEQ] [--thread ID]")
             return 2
         }
-        let channel = pos[0].clone()
+        let channel = normalize_channel(pos[0])
+        if channel.is_empty() { fail ArgError { message: "read: empty channel" } }
         let since = opt_seq(args, "--since")? ?? 0
         let thread_id = opt_value(args, "--thread")
         let res = store_read(root_dir, board_id, channel, since, thread_id)?
@@ -486,6 +517,26 @@ fn dispatch(args: Vec<str>) -> u8
                 out.push("  ${format_message_line(msg)}\n")
             }
             std.sys.Stdio.write_out(out)?
+        }
+        return 0
+    }
+
+    if cmd == "merge-table" {
+        let st = store_status(root_dir, board_id)?
+        let rows = Vec.new<str>()
+        for a in st.agents {
+            if is_coordinator(a.role) { continue }
+            if json_mode {
+                rows.push(std.json.encode(a))
+            } else {
+                rows.push("${a.handle} | ${table_cell(a.branch)} | ${table_cell(a.commit)} | ${table_cell(a.summary)}")
+            }
+        }
+        if json_mode {
+            std.sys.Stdio.write_out("[${std.text.join(rows, ",")}]\n")?
+        } else {
+            std.sys.Stdio.write_out("peer | branch | commit | summary\n")?
+            for row in rows { std.sys.Stdio.write_out("$row\n")? }
         }
         return 0
     }
