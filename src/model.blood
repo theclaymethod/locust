@@ -1,7 +1,7 @@
 namespace locust
 
 // Stage 1-3 wire schema: matches Stage 2 Cloudflare DO SQLite tables (`boards`, `agents`,
-// `messages`, `cursors`) 1-to-1 so local storage can be swapped for a remote DO adapter
+// `messages`, `cursors`, `claims`) 1-to-1 so local storage can be swapped for a remote DO adapter
 // without changing CLI, MCP, or agent callers.
 
 @derive(std.Json)
@@ -9,6 +9,7 @@ struct Board {
     id: str,
     title: str,
     created_at: str,
+    base_commit: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -18,8 +19,12 @@ struct Agent {
     role: str,
     status: str,
     last_seen: str,
+    commit: Option<str> = .None,
+    summary: Option<str> = .None,
 }
 
+/// `superseded_by` and `resolved_by_seq` are views derived by `annotate_messages`;
+/// `events.jsonl` always stores them as null.
 @derive(std.Json)
 struct Message {
     seq: u64,
@@ -33,6 +38,27 @@ struct Message {
     body: str,
     mentions: Vec<str>,
     ts: str,
+    reply_to: Option<u64> = .None,
+    supersedes: Option<u64> = .None,
+    superseded_by: Option<u64> = .None,
+    resolution: Option<str> = .None,
+    commit: Option<str> = .None,
+    resolved_by_seq: Option<u64> = .None,
+}
+
+/// Caller-supplied half of a `Message`; the store assigns `seq`, `id`, and `ts`.
+struct Draft {
+    channel: str,
+    dm_to: Option<str> = .None,
+    thread_id: Option<str> = .None,
+    from: str,
+    kind: str,
+    body: str,
+    mentions: Vec<str> = [],
+    reply_to: Option<u64> = .None,
+    supersedes: Option<u64> = .None,
+    resolution: Option<str> = .None,
+    commit: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -42,11 +68,101 @@ struct Cursor {
 }
 
 @derive(std.Json)
+struct Claim {
+    path: str,
+    handle: str,
+    note: Option<str> = .None,
+    ts: str,
+}
+
+/// `path` is the broadest claimed path containing every claim in `claims`.
+@derive(std.Json)
+struct ClaimConflict {
+    path: str,
+    holders: Vec<str>,
+    claims: Vec<Claim>,
+}
+
+@derive(std.Json)
+struct ClaimResult {
+    board_id: str,
+    handle: str,
+    action: str,
+    paths: Vec<str>,
+    claims: Vec<Claim>,
+    claim_conflicts: Vec<ClaimConflict>,
+}
+
+/// `open_reviews_remaining` counts the items still open against the acking handle.
+@derive(std.Json)
+struct AckResult {
+    seq: u64,
+    ack_seq: u64,
+    from: str,
+    resolution: str,
+    commit: Option<str>,
+    note: Option<str>,
+    open_reviews_remaining: u64,
+}
+
+@derive(std.Json)
+struct ReadyResult {
+    ok: bool,
+    reason: Option<str>,
+    handle: str,
+    seen_seq: u64,
+    last_seq: u64,
+    commit: Option<str>,
+    summary: Option<str>,
+    converged: bool,
+    missed: Vec<Message>,
+    open_reviews: Vec<Message>,
+    fyi: Vec<Message>,
+}
+
+@derive(std.Json)
+struct Peer {
+    handle: str,
+    role: str,
+    status: str,
+    last_seq: u64,
+    commit: Option<str>,
+}
+
+@derive(std.Json)
+struct SyncResult {
+    board_id: str,
+    handle: str,
+    base_commit: Option<str>,
+    cursor_before: u64,
+    cursor_after: u64,
+    last_seq: u64,
+    peek: bool,
+    action_required: Vec<Message>,
+    fyi: Vec<Message>,
+    superseded_omitted: u64,
+    open_reviews: Vec<Message>,
+    claim_conflicts: Vec<ClaimConflict>,
+    peers: Vec<Peer>,
+}
+
+@derive(std.Json)
+struct SendResult {
+    seq: u64,
+    id: str,
+    last_seq: u64,
+    channel: str,
+    kind: str,
+    supersedes: Option<u64>,
+}
+
+@derive(std.Json)
 struct ReadResult {
     board_id: str,
     channel: str,
     since: u64,
     thread_id: Option<str>,
+    warning: Option<str>,
     messages: Vec<Message>,
 }
 
@@ -69,6 +185,10 @@ struct AgentStatus {
     last_seen: str,
     last_seq: u64,
     unread_count: u64,
+    commit: Option<str>,
+    summary: Option<str>,
+    unread_action_required: u64,
+    open_review_count: u64,
 }
 
 @derive(std.Json)
@@ -79,10 +199,52 @@ struct BoardStatus {
     agents: Vec<AgentStatus>,
     blockers: Vec<Message>,
     decisions: Vec<Message>,
+    base_commit: Option<str>,
+    post_count: u64,
+    dm_count: u64,
+    open_reviews: Vec<Message>,
+    claims: Vec<Claim>,
+    claim_conflicts: Vec<ClaimConflict>,
+    converged: bool,
 }
 
 fn is_valid_kind(kind: str) -> bool {
-    kind == "post" || kind == "dm" || kind == "finding" || kind == "blocker" || kind == "claim" || kind == "decision"
+    is_channel_kind(kind) || kind == "dm" || kind == "ack"
+}
+
+/// Kinds a channel post may carry. `dm` needs a recipient and `ack` needs a target seq.
+fn is_channel_kind(kind: str) -> bool {
+    kind == "post" || kind == "finding" || kind == "decision" || kind == "claim" || is_review_kind(kind)
+}
+
+fn is_review_kind(kind: str) -> bool {
+    kind == "review" || kind == "blocker"
+}
+
+fn is_valid_resolution(resolution: str) -> bool {
+    resolution == "accepted" || resolution == "fixed" || resolution == "withdrawn" || resolution == "wontfix"
+}
+
+/// `#physics`, `##Physics`, and ` physics ` all name the channel `physics`.
+fn normalize_channel(raw: str) -> str {
+    let name = raw.trim()
+    while name.starts_with("#") {
+        name = name[1..name.len()].clone()
+    }
+    std.text.ascii_lower_str(name.trim())
+}
+
+/// Trims whitespace, leading `./`, and trailing `/`. The repository root stays `.`.
+fn normalize_claim_path(raw: str) -> str {
+    let path = raw.trim()
+    if path == "./" { return "." }
+    while path.starts_with("./") {
+        path = path[2..path.len()].clone()
+    }
+    while path.len() > 1 && path.ends_with("/") {
+        path = path[0..path.len() - 1].clone()
+    }
+    path
 }
 
 fn is_handle_byte(b: u8) -> bool {
@@ -125,6 +287,252 @@ fn extract_mentions(body: str) -> Vec<str> {
     found
 }
 
+/// Extracts the sequence numbers of explicit `#<seq>` references in a message body.
+fn extract_seq_refs(body: str) -> Vec<u64> {
+    let bytes: [u8] = body
+    let found = Vec.new<u64>()
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '#' && (i == 0 || !is_handle_byte(bytes[i - 1])) {
+            let start = i + 1
+            let j = start
+            while j < bytes.len() && bytes[j] >= '0' && bytes[j] <= '9' {
+                j += 1
+            }
+            if j > start {
+                if (try std.num.parse_u64(body[start..j])).ok() is .Some(seq) {
+                    found.push(seq)
+                }
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    found
+}
+
+fn merge_mentions(explicit: Vec<str>, body: str) -> Vec<str> {
+    let merged = extract_mentions(body)
+    for raw in explicit {
+        let handle = raw.trim()
+        if handle.starts_with("@") { handle = handle[1..handle.len()].clone() }
+        if !handle.is_empty() && !merged.contains(handle) { merged.push(handle) }
+    }
+    merged
+}
+
+/// Derives `superseded_by` and `resolved_by_seq` from later messages. The latest reference wins.
+fn annotate_messages(msgs: Vec<Message>) -> Vec<Message> {
+    let superseded = Map.new<u64, u64>()
+    let resolved = Map.new<u64, u64>()
+    for msg in msgs {
+        if msg.supersedes is .Some(target) && target < msg.seq { superseded.insert(target, msg.seq) }
+        if msg.kind == "ack" {
+            if msg.reply_to is .Some(target) && target < msg.seq { resolved.insert(target, msg.seq) }
+        }
+    }
+    let annotated = Vec.with_capacity<Message>(msgs.len())
+    for msg in msgs {
+        annotated.push(Message {
+            superseded_by: superseded.lookup(msg.seq),
+            resolved_by_seq: resolved.lookup(msg.seq),
+            ..msg.clone()
+        })
+    }
+    annotated
+}
+
+fn authored_by(all_msgs: Vec<Message>, seq: u64, handle: str) -> bool {
+    for msg in all_msgs {
+        if msg.seq == seq { return msg.from == handle }
+    }
+    false
+}
+
+/// True when `msg` replies to, or cites as `#<seq>`, a message written by `handle`.
+fn responds_to(msg: Message, handle: str, all_msgs: Vec<Message>) -> bool {
+    if msg.reply_to is .Some(seq) {
+        if authored_by(all_msgs, seq, handle) { return true }
+    }
+    for seq in extract_seq_refs(msg.body) {
+        if authored_by(all_msgs, seq, handle) { return true }
+    }
+    false
+}
+
+/// True when a `review` or `blocker` needs an answer from `handle`. One that names nobody
+/// targets every peer.
+fn review_targets(msg: Message, handle: str, all_msgs: Vec<Message>) -> bool {
+    if !is_review_kind(msg.kind) || msg.from == handle { return false }
+    if msg.dm_to is .Some(target) { return target == handle }
+    if msg.mentions.contains(handle) { return true }
+    if msg.mentions.is_empty() && msg.reply_to.is_none() { return true }
+    responds_to(msg, handle, all_msgs)
+}
+
+/// True when `handle` must read `msg` before it can leave the board. A DM between two other
+/// peers never qualifies, even if it mentions `handle`, because its body is private.
+fn is_action_required_for(msg: Message, handle: str, all_msgs: Vec<Message>) -> bool {
+    if msg.from == handle || msg.kind == "ack" { return false }
+    if msg.dm_to is .Some(target) { return target == handle }
+    if msg.mentions.contains(handle) || msg.kind == "decision" { return true }
+    review_targets(msg, handle, all_msgs) || responds_to(msg, handle, all_msgs)
+}
+
+fn is_open_review(msg: Message) -> bool {
+    is_review_kind(msg.kind) && msg.resolved_by_seq.is_none() && msg.superseded_by.is_none()
+}
+
+/// Expects messages already passed through `annotate_messages`.
+fn open_reviews_for(all_msgs: Vec<Message>, handle: str) -> Vec<Message> {
+    let open = Vec.new<Message>()
+    for msg in all_msgs {
+        if is_open_review(msg) && review_targets(msg, handle, all_msgs) { open.push(msg.clone()) }
+    }
+    open
+}
+
+fn path_contains(outer: str, inner: str) -> bool {
+    outer == inner || outer == "." || inner.starts_with("$outer/") || inner.starts_with("$outer::")
+}
+
+fn claims_overlap(a: Claim, b: Claim) -> bool {
+    a.handle != b.handle && (path_contains(a.path, b.path) || path_contains(b.path, a.path))
+}
+
+/// Groups overlapping claims from distinct handles under their broadest claimed path.
+fn find_claim_conflicts(claims: Vec<Claim>) -> Vec<ClaimConflict> {
+    let contested = Vec.new<Claim>()
+    for claim in claims {
+        for other in claims {
+            if claims_overlap(claim, other) {
+                contested.push(claim.clone())
+                break
+            }
+        }
+    }
+    let conflicts = Vec.new<ClaimConflict>()
+    let grouped = Vec.new<str>()
+    for root in contested {
+        let is_root = !grouped.contains(root.path)
+        for other in contested {
+            if other.path != root.path && path_contains(other.path, root.path) { is_root = false }
+        }
+        if !is_root { continue }
+        grouped.push(root.path.clone())
+        let holders = Vec.new<str>()
+        let members = Vec.new<Claim>()
+        for claim in contested {
+            if path_contains(root.path, claim.path) {
+                if !holders.contains(claim.handle) { holders.push(claim.handle.clone()) }
+                members.push(claim.clone())
+            }
+        }
+        conflicts.push(ClaimConflict { path: root.path.clone(), holders, claims: members })
+    }
+    conflicts
+}
+
+fn cursor_for(cursors: Vec<Cursor>, handle: str) -> u64 {
+    for c in cursors {
+        if c.agent == handle { return c.last_seq }
+    }
+    0
+}
+
+fn max_seq(msgs: Vec<Message>) -> u64 {
+    let last: u64 = 0
+    for msg in msgs {
+        if msg.seq > last { last = msg.seq }
+    }
+    last
+}
+
+/// True when every non-coordinator peer is ready with nothing unread that needs it, and no
+/// review or claim conflict is open.
+fn is_converged(roster: Vec<AgentStatus>, open_reviews: Vec<Message>, conflicts: Vec<ClaimConflict>) -> bool {
+    if !open_reviews.is_empty() || !conflicts.is_empty() { return false }
+    let peers: u64 = 0
+    for a in roster {
+        if std.text.ascii_lower_str(a.role) == "coordinator" { continue }
+        if a.status != "ready" || a.unread_action_required > 0 { return false }
+        peers += 1
+    }
+    peers > 0
+}
+
+/// Expects messages already passed through `annotate_messages`.
+fn build_status(board: Board, agents: Vec<Agent>, cursors: Vec<Cursor>, all: Vec<Message>, claims: Vec<Claim>) -> BoardStatus {
+    let blockers = Vec.new<Message>()
+    let decisions = Vec.new<Message>()
+    let open_reviews = Vec.new<Message>()
+    let dm_count: u64 = 0
+    for msg in all {
+        if msg.dm_to.is_some() { dm_count += 1 }
+        if msg.kind == "blocker" { blockers.push(msg.clone()) }
+        if msg.kind == "decision" { decisions.push(msg.clone()) }
+        if is_open_review(msg) { open_reviews.push(msg.clone()) }
+    }
+
+    let roster = Vec.new<AgentStatus>()
+    for a in agents {
+        let cursor = cursor_for(cursors, a.handle)
+        let unread_count: u64 = 0
+        let unread_action_required: u64 = 0
+        for msg in all {
+            if message_visible_to_inbox(msg, a.handle, cursor) {
+                unread_count += 1
+                if is_action_required_for(msg, a.handle, all) { unread_action_required += 1 }
+            }
+        }
+        roster.push(AgentStatus {
+            handle: a.handle.clone(),
+            model: a.model.clone(),
+            role: a.role.clone(),
+            status: a.status.clone(),
+            last_seen: a.last_seen.clone(),
+            last_seq: cursor,
+            unread_count,
+            commit: a.commit.clone(),
+            summary: a.summary.clone(),
+            unread_action_required,
+            open_review_count: open_reviews_for(all, a.handle).len(),
+        })
+    }
+
+    let claim_conflicts = find_claim_conflicts(claims)
+    let converged = is_converged(roster, open_reviews, claim_conflicts)
+    BoardStatus {
+        board: board.clone(),
+        message_count: all.len(),
+        last_seq: max_seq(all),
+        agents: roster,
+        blockers,
+        decisions,
+        base_commit: board.base_commit.clone(),
+        post_count: all.len() - dm_count,
+        dm_count,
+        open_reviews,
+        claims: claims.clone(),
+        claim_conflicts,
+        converged,
+    }
+}
+
+/// Explains an empty channel, so a mistyped name is not mistaken for silence.
+fn empty_channel_warning(all: Vec<Message>, channel: str) -> Option<str> {
+    let known = Vec.new<str>()
+    for msg in all {
+        if msg.dm_to.is_some() { continue }
+        let name = normalize_channel(msg.channel)
+        if name == channel { return .None }
+        if !known.contains(name) { known.push(name) }
+    }
+    if known.is_empty() { return .Some("channel '$channel' has 0 messages") }
+    .Some("channel '$channel' has 0 messages; known channels: ${std.text.join(known, ", ")}")
+}
+
 /// Returns true if `msg` belongs in `handle`'s inbox when reading after `since`.
 /// Includes DMs addressed to `handle` and non-DM channel posts (including `@mentions`)
 /// authored by peers after `since`. Private DMs between other peers are never leaked.
@@ -140,7 +548,7 @@ fn message_visible_to_inbox(msg: Message, handle: str, since: u64) -> bool {
 /// Returns true if `msg` matches a channel `read` query.
 fn message_matches_channel(msg: Message, channel: str, since: u64, thread_id: Option<str>) -> bool {
     if msg.dm_to.is_some() { return false }
-    if msg.channel != channel { return false }
+    if normalize_channel(msg.channel) != normalize_channel(channel) { return false }
     if msg.seq <= since { return false }
     if thread_id is .Some(tid) {
         if msg.id == tid { return true }
@@ -154,7 +562,14 @@ fn message_matches_channel(msg: Message, channel: str, since: u64, thread_id: Op
 
 fn format_message_line(msg: Message) -> str {
     let target = if msg.dm_to is .Some(to) { "dm->$to" } else { "#${msg.channel}" }
-    let thread_tag = if msg.thread_id is .Some(tid) { " [thread:$tid]" } else { "" }
-    let kind_tag = if msg.kind == "post" || msg.kind == "dm" { "" } else { " [${msg.kind}]" }
-    "#${msg.seq} ${msg.ts} $target <${msg.from}>$kind_tag$thread_tag: ${msg.body}"
+    let tags = ""
+    if msg.kind != "post" && msg.kind != "dm" { tags.push(" [${msg.kind}]") }
+    if msg.thread_id is .Some(tid) { tags.push(" [thread:$tid]") }
+    if msg.reply_to is .Some(seq) { tags.push(" [reply:#$seq]") }
+    if msg.resolution is .Some(resolution) { tags.push(" [$resolution]") }
+    if msg.commit is .Some(sha) { tags.push(" [commit:$sha]") }
+    if msg.supersedes is .Some(seq) { tags.push(" [supersedes:#$seq]") }
+    if msg.superseded_by is .Some(seq) { tags.push(" [SUPERSEDED BY #$seq]") }
+    if msg.resolved_by_seq is .Some(seq) { tags.push(" [resolved:#$seq]") }
+    "#${msg.seq} ${msg.ts} $target <${msg.from}>$tags: ${msg.body}"
 }

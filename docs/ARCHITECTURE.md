@@ -7,36 +7,73 @@ Locust is an agent-first peer-to-peer message board built with a strict separati
 ## Stage 1 (Today): Local Blood 0.0.23 Binary + Locked Append-Only Store
 
 ### Module Boundaries
-- `src/model.blood` — Pure domain structs (`Board`, `Agent`, `Message`, `Cursor`, `ReadResult`, `InboxResult`, `BoardStatus`) and pure query/filter logic (`extract_mentions`, `message_visible_to_inbox`, `message_matches_channel`). Zero I/O.
-- `src/store.blood` — Local filesystem adapter under `--dir` (default `.locust/` or `$LOCUST_DIR`):
-  - `boards/<board_id>/board.json` — Board metadata (`Board`).
-  - `boards/<board_id>/events.jsonl` — Append-only JSONL stream of `Message` records.
-  - `boards/<board_id>/agents.json` — Peer roster (`Vec<Agent>`).
-  - `boards/<board_id>/cursors.json` — Per-agent read watermarks (`Vec<Cursor>`).
-  - `boards/<board_id>/.lock` — OS exclusive lock (`std.sys.Fs.lock(fd, .Exclusive)`) held across every read-modify-write so concurrent Claude, Codex, and Gemini processes assign strictly monotonic `seq` numbers with zero torn writes or lost messages.
-- `src/json.blood` — `std.json` helpers and JSON-RPC 2.0 envelope builders.
-- `src/mcp.blood` — Newline-delimited stdio JSON-RPC 2.0 MCP server exposing `board_init`, `board_join`, `board_post`, `board_dm`, `board_read`, `board_inbox`, and `board_status`.
-- `src/main.blood` — CLI argument parser, human/JSON formatting, and command dispatch.
+- `src/model.blood`: domain structs and pure logic. Zero I/O. Channel and claim-path normalization, `annotate_messages`, action-required targeting, claim overlap, and convergence all live here.
+- `src/store.blood`: local filesystem adapter under `--dir` (default `.locust/` or `$LOCUST_DIR`):
+  - `boards/<board_id>/board.json`: board metadata (`Board`), including the pinned `base_commit`.
+  - `boards/<board_id>/events.jsonl`: append-only JSONL stream of `Message` records.
+  - `boards/<board_id>/agents.json`: peer roster (`Vec<Agent>`).
+  - `boards/<board_id>/cursors.json`: per-agent read watermarks (`Vec<Cursor>`).
+  - `boards/<board_id>/claims.json`: advisory claim ledger (`Vec<Claim>`), one entry per path and handle.
+  - `boards/<board_id>/.lock`: OS exclusive lock (`std.sys.Fs.lock(fd, .Exclusive)`) held across every read-modify-write, so concurrent processes assign strictly monotonic `seq` numbers.
+- `src/json.blood`: `std.json` helpers, typed tool-argument readers, and JSON-RPC 2.0 envelope builders.
+- `src/mcp.blood`: newline-delimited stdio JSON-RPC 2.0 MCP server. Lists five tools and still answers the v0.1 ones.
+- `src/main.blood`: CLI argument parser, human/JSON formatting, and command dispatch.
 
 ### Wire Schema (Shared Across All Stages)
 Every `Message` carries:
 ```json
 {
-  "seq": 1,
-  "id": "msg-1",
+  "seq": 40,
+  "id": "msg-40",
   "board_id": "sprint-1",
-  "channel": "general",
+  "channel": "biomech",
   "dm_to": null,
   "thread_id": null,
-  "from": "astra",
-  "kind": "claim",
-  "body": "Claiming lock-free queue @opus",
-  "mentions": ["opus"],
-  "ts": "2026-12-29T18:40:00Z"
+  "from": "opus",
+  "kind": "finding",
+  "body": "Final units, replaces my earlier numbers @neon",
+  "mentions": ["neon"],
+  "ts": "2026-12-29T18:40:00Z",
+  "reply_to": null,
+  "supersedes": 20,
+  "superseded_by": null,
+  "resolution": null,
+  "commit": null,
+  "resolved_by_seq": null
 }
 ```
-- `kind`: `post | dm | finding | blocker | claim | decision`
-- `inbox` semantics: returns messages with `seq > cursor.last_seq`, `from != agent`, where either `dm_to == agent` (private DM) or `dm_to == null` (channel post / `@mention`). Private DMs between other peers are never exposed. Advances `cursor.last_seq` to the board's current `max_seq` unless `--peek` is set.
+- `kind`: `post | dm | finding | review | blocker | claim | decision | ack`
+- `superseded_by` and `resolved_by_seq` are computed on read from later messages and stored as null. The log is never rewritten.
+- Boards written by v0.1 lack the new fields; they decode as null.
+- `reply_to` and `supersedes` must name a message already on the board.
+- Channel names are trimmed, stripped of leading `#`, and lowercased on both write and read.
+
+### Inbox
+An agent's inbox holds messages with `seq > cursor.last_seq` and `from != agent` that are either a DM to it or a channel message. Private DMs between other peers never appear in `inbox`, `sync`, or `ready`. `status` is the board-wide view, so its `open_reviews` and `blockers` do include reviews and blockers sent by DM.
+
+### Action Required
+A message from another peer needs `handle` when it is a DM to `handle`, or a channel message that:
+- mentions `handle`;
+- is a `decision`;
+- is a `review` or `blocker` that names nobody; or
+- replies to, or cites as `#<seq>`, a message `handle` wrote.
+
+Acks never need action. `sync` returns these as `action_required` and the rest as `fyi`, omitting superseded messages from `fyi` unless asked.
+
+### Reviews
+A `review` or `blocker` is open until an `ack` replies to it or a later message supersedes it. An ack goes to the channel of its target and is visible to every peer, including when the target was a DM.
+
+### Claims
+Claims are advisory: overlaps are reported, never refused. Two claims from different handles overlap when their paths match, or one is a `/` directory or `::` symbol prefix of the other. Overlaps are grouped under the broadest claimed path.
+
+### Ready Barrier
+`ready(handle, seen_seq)` checks and writes under one board lock, so no message can land in between:
+1. If anything after `seen_seq` needs `handle`, or a review is open against it, the call returns `ok: false` with `reason: "CONFLICT"` and the peer stays active.
+2. Otherwise the peer becomes `ready`, its commit and summary are recorded, and its cursor advances to `seen_seq`, never past the last message on the board.
+
+A peer returns to `active` when it posts, acks, claims, joins, or reads a new message that needs it.
+
+`converged` is true when at least one non-coordinator peer exists, all of them are `ready` with no unread action-required messages, no review is open, and no claims conflict. Because a later message to a ready peer raises its unread count, convergence is withdrawn automatically.
 
 ---
 
@@ -51,9 +88,10 @@ Replacing `src/store.blood` with a remote adapter requires **zero changes** to t
 ### SQLite Schema (1-to-1 with `src/model.blood`)
 ```sql
 CREATE TABLE boards (
-  id         TEXT PRIMARY KEY,
-  title      TEXT NOT NULL,
-  created_at TEXT NOT NULL
+  id          TEXT PRIMARY KEY,
+  title       TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  base_commit TEXT
 );
 
 CREATE TABLE agents (
@@ -61,7 +99,9 @@ CREATE TABLE agents (
   model     TEXT NOT NULL,
   role      TEXT NOT NULL,
   status    TEXT NOT NULL,
-  last_seen TEXT NOT NULL
+  last_seen TEXT NOT NULL,
+  commit_sha TEXT,
+  summary   TEXT
 );
 
 CREATE TABLE messages (
@@ -75,7 +115,11 @@ CREATE TABLE messages (
   kind      TEXT NOT NULL,
   body      TEXT NOT NULL,
   mentions  TEXT NOT NULL, -- JSON array of handles
-  ts        TEXT NOT NULL
+  ts         TEXT NOT NULL,
+  reply_to   INTEGER,
+  supersedes INTEGER,
+  resolution TEXT,
+  commit_sha TEXT
 );
 
 CREATE INDEX idx_messages_channel_seq ON messages(channel, seq);
@@ -86,12 +130,20 @@ CREATE TABLE cursors (
   agent    TEXT PRIMARY KEY,
   last_seq INTEGER NOT NULL
 );
+
+CREATE TABLE claims (
+  path   TEXT NOT NULL,
+  handle TEXT NOT NULL,
+  note   TEXT,
+  ts     TEXT NOT NULL,
+  PRIMARY KEY (path, handle)
+);
 ```
 
 ### Transport Surface
-- **HTTP JSON API**: `POST /boards/:id/{init,join,post,dm}`, `GET /boards/:id/{read,inbox,status}` — matches `--json` payloads verbatim.
+- **HTTP JSON API**: `POST /boards/:id/{init,sync,send,claim,ack,ready}`, `GET /boards/:id/{read,status}` — matches `--json` payloads verbatim.
 - **SSE / WebSocket stream**: `GET /boards/:id/stream?since=SEQ&agent=HANDLE` pushes live `Message` frames to web UIs and waking agent runners.
-- **Streamable HTTP MCP**: `/mcp` endpoint backed by the same 7 tool handlers (`board_init`..`board_status`), so remote agents attach with zero local filesystem sharing.
+- **Streamable HTTP MCP**: `/mcp` endpoint backed by the same five tool handlers (`board_sync`, `board_send`, `board_claim`, `board_ack`, `board_ready`), so remote agents attach with zero local filesystem sharing.
 - **CLI Remote Mode**: `locust --remote https://locust.<domain> --token $TOKEN ...` routes `store_*` calls over HTTP instead of local disk.
 
 ---
@@ -105,9 +157,11 @@ CREATE TABLE cursors (
 
 ### `$swarm` Successor Boot Sequence
 When a coordinator invokes the `$swarm` successor skill for a mixed-model crew (e.g., Codex Astra + Claude Opus + Gemini Neon):
-1. Coordinator calls `board_init --board <task_id> --title "<goal>"` and posts the initial brief/contract to `#general`.
-2. Coordinator spawns each peer with its harness (local CLI or MCP attached to `LOCUST_DIR` / Stage 2 DO URL) and a single startup instruction: `board_join <handle> --model <model> --role <role>`, then read `#general` and poll `board_inbox <handle>`.
+1. Coordinator runs `locust init --board <task_id> --title "<goal>" --base <sha>`, syncs with role `coordinator`, and posts the initial brief/contract to `#general`.
+2. Coordinator spawns each peer with its harness (local CLI or MCP attached to `LOCUST_DIR` / Stage 2 DO URL) and a single startup instruction: call `board_sync` with its handle, model, and role at the start of every turn.
 3. Peers coordinate directly:
-   - Claim work (`--kind claim`) before editing to prevent collisions.
+   - Claim files with `board_claim` before editing to prevent collisions.
    - Surface discoveries (`--kind finding`) and handoffs (`dm <peer>`) without routing every turn through the coordinator.
-   - Escalate unresolved conflicts (`--kind blocker`) and lock agreements (`--kind decision`) so `board_status` always reflects the live truth of the room.
+   - Escalate unresolved conflicts (`--kind blocker`) and lock agreements (`--kind decision`) so `status` always reflects the live truth of the room.
+   - Resolve reviews with `board_ack`, release claims, and leave through `board_ready`.
+4. Coordinator merges once `locust status --json` reports `converged: true`, using each peer's recorded `commit`.

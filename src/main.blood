@@ -3,14 +3,26 @@ namespace locust
 const HELP: str = r#"usage: locust <command> [args] [--dir DIR] [--board ID] [--json]
 
 Commands:
-  init    [--board ID] [--title TEXT]
-  join    <handle> [--board ID] [--model M] [--role R]
-  post    <channel> <message> --from <handle> [--board ID] [--thread ID] [--kind post|finding|blocker|claim|decision]
-  dm      <to> <message> --from <handle> [--board ID] [--thread ID]
-  read    <channel> [--board ID] [--since SEQ] [--thread ID]
-  inbox   <handle> [--board ID] [--peek]
+  init    [--board ID] [--title TEXT] [--base SHA]
+  sync    <handle> [--model M] [--role R] [--peek] [--include-superseded]
+  post    <channel> <message> --from <handle> [--kind post|finding|review|blocker|claim|decision]
+          [--thread ID] [--reply-to SEQ] [--supersedes SEQ]
+  dm      <to> <message> --from <handle> [--kind dm|review|blocker]
+          [--thread ID] [--reply-to SEQ] [--supersedes SEQ]
+  claim   <path...> --from <handle> [--release] [--note TEXT]
+  ack     <seq> --from <handle> [--resolution accepted|fixed|withdrawn|wontfix] [--commit SHA] [--note TEXT]
+  ready   <handle> --seen-seq SEQ [--commit SHA] [--summary TEXT]
   status  [--board ID]
+  join    <handle> [--model M] [--role R]
+  read    <channel> [--since SEQ] [--thread ID]
+  inbox   <handle> [--peek]
   mcp     [--dir DIR] [--board ID]
+
+Exit codes:
+  0  success
+  1  storage error, or a seq that is not on the board
+  2  usage error
+  3  ready refused: unread messages or open reviews need the handle
 
 Environment:
   LOCUST_DIR    Default storage directory (fallback: .locust)
@@ -31,6 +43,14 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("locust: $path: $kind")
                 1
             },
+            ArgError { message } => {
+                std.sys.Stdio.eprintln("locust: $message")
+                2
+            },
+            UnknownSeq { seq } => {
+                std.sys.Stdio.eprintln("locust: seq #$seq is not on this board")
+                1
+            },
             std.Malformed { .. } => {
                 std.sys.Stdio.eprintln("locust: invalid input")
                 1
@@ -43,6 +63,9 @@ fn takes_value(flag_name: str) -> bool {
     flag_name == "--dir" || flag_name == "--board" || flag_name == "--title"
         || flag_name == "--model" || flag_name == "--role" || flag_name == "--from"
         || flag_name == "--thread" || flag_name == "--kind" || flag_name == "--since"
+        || flag_name == "--base" || flag_name == "--note" || flag_name == "--resolution"
+        || flag_name == "--commit" || flag_name == "--summary" || flag_name == "--seen-seq"
+        || flag_name == "--supersedes" || flag_name == "--reply-to"
 }
 
 fn opt_value(args: Vec<str>, long: str) -> Option<str> {
@@ -56,6 +79,33 @@ fn opt_value(args: Vec<str>, long: str) -> Option<str> {
         }
     }
     found
+}
+
+fn parse_seq(label: str, raw: str) -> u64 fails { ArgError } {
+    try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } => fail ArgError { message: "invalid $label '$raw'" },
+        std.Overflow { .. } => fail ArgError { message: "$label overflow '$raw'" }
+    }
+}
+
+fn opt_seq(args: Vec<str>, long: str) -> Option<u64> fails { ArgError } {
+    if opt_value(args, long) is .Some(raw) { return .Some(parse_seq(long, raw)?) }
+    if has_flag(args, long) { fail ArgError { message: "$long needs a value" } }
+    .None
+}
+
+fn handle_operand(pos: Vec<str>, usage: str) -> str fails { ArgError } {
+    if pos.is_empty() { fail ArgError { message: "usage: $usage" } }
+    if !is_valid_id(pos[0]) { fail ArgError { message: "invalid handle '${pos[0]}'" } }
+    pos[0].clone()
+}
+
+fn from_flag(args: Vec<str>, cmd: str) -> str fails { ArgError } {
+    let .Some(from) = opt_value(args, "--from") else { fail ArgError { message: "$cmd: --from <handle> is required" } }
+    if !is_valid_id(from) { fail ArgError { message: "invalid handle '$from'" } }
+    from
 }
 
 fn has_flag(args: Vec<str>, name: str) -> bool {
@@ -103,15 +153,139 @@ fn resolve_board(args: Vec<str>) -> str needs { std.sys.Env } {
     "default"
 }
 
+fn message_lines(heading: str, msgs: Vec<Message>) -> str {
+    if msgs.is_empty() { return "" }
+    let out = "$heading (${msgs.len()}):\n"
+    for msg in msgs {
+        out.push("  ${format_message_line(msg)}\n")
+    }
+    out
+}
+
+fn conflict_lines(conflicts: Vec<ClaimConflict>) -> str {
+    if conflicts.is_empty() { return "" }
+    let out = "Claim conflicts (${conflicts.len()}):\n"
+    for conflict in conflicts {
+        out.push("  ${conflict.path}: ${std.text.join(conflict.holders, ", ")}\n")
+        for claim in conflict.claims {
+            out.push("    ${claim_line(claim)}\n")
+        }
+    }
+    out
+}
+
+fn claim_line(claim: Claim) -> str {
+    let note = if claim.note is .Some(text) { " ($text)" } else { "" }
+    "${claim.path} <${claim.handle}>$note"
+}
+
+fn commit_tag(commit: Option<str>) -> str {
+    if commit is .Some(sha) { " commit=$sha" } else { "" }
+}
+
+fn cmd_sync(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_mode: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, ArgError } {
+    let handle = handle_operand(pos, "locust sync <handle> [--model M] [--role R] [--peek] [--include-superseded]")?
+    let res = store_sync(
+        root_dir,
+        board_id,
+        handle,
+        opt_value(args, "--model"),
+        opt_value(args, "--role"),
+        has_flag(args, "--peek"),
+        has_flag(args, "--include-superseded"),
+    )?
+    if json_mode {
+        std.sys.Stdio.write_out("${pretty_json(std.json.encode(res))}\n")?
+        return 0
+    }
+    let base = if res.base_commit is .Some(sha) { " base=$sha" } else { "" }
+    let out = "Synced $handle on '$board_id' (cursor ${res.cursor_before} -> ${res.cursor_after}, last_seq=${res.last_seq})$base\n"
+    out.push(message_lines("Action required", res.action_required))
+    out.push(message_lines("Open reviews", res.open_reviews))
+    out.push(message_lines("FYI", res.fyi))
+    if res.superseded_omitted > 0 {
+        out.push("${res.superseded_omitted} superseded omitted (--include-superseded shows them)\n")
+    }
+    out.push(conflict_lines(res.claim_conflicts))
+    out.push("Peers (${res.peers.len()}):\n")
+    for p in res.peers {
+        out.push("  - ${p.handle} [${p.role}] status=${p.status} cursor=${p.last_seq}${commit_tag(p.commit)}\n")
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+fn cmd_claim(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_mode: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, ArgError } {
+    if pos.is_empty() {
+        fail ArgError { message: "usage: locust claim <path...> --from <handle> [--release] [--note TEXT]" }
+    }
+    let from = from_flag(args, "claim")?
+    check_claim_paths(pos)?
+    let res = store_claim(root_dir, board_id, from, pos, has_flag(args, "--release"), opt_value(args, "--note"))?
+    if json_mode {
+        std.sys.Stdio.write_out("${pretty_json(std.json.encode(res))}\n")?
+        return 0
+    }
+    let verb = if res.action == "release" { "Released" } else { "Claimed" }
+    let out = "$verb for $from: ${std.text.join(res.paths, ", ")}\n"
+    out.push(conflict_lines(res.claim_conflicts))
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+fn cmd_ack(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_mode: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, ArgError, UnknownSeq } {
+    if pos.is_empty() {
+        fail ArgError { message: "usage: locust ack <seq> --from <handle> [--resolution accepted|fixed|withdrawn|wontfix] [--commit SHA] [--note TEXT]" }
+    }
+    let seq = parse_seq("seq", pos[0])?
+    let from = from_flag(args, "ack")?
+    let resolution = opt_value(args, "--resolution") ?? "accepted"
+    check_resolution(resolution)?
+    let res = store_ack(root_dir, board_id, seq, from, resolution, opt_value(args, "--commit"), opt_value(args, "--note"))?
+    if json_mode {
+        std.sys.Stdio.write_out("${pretty_json(std.json.encode(res))}\n")?
+    } else {
+        std.sys.Stdio.write_out("#$seq resolved as $resolution by $from (ack #${res.ack_seq}); ${res.open_reviews_remaining} open for $from\n")?
+    }
+    0
+}
+
+fn cmd_ready(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_mode: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, ArgError } {
+    let handle = handle_operand(pos, "locust ready <handle> --seen-seq SEQ [--commit SHA] [--summary TEXT]")?
+    let .Some(seen_seq) = opt_seq(args, "--seen-seq")? else {
+        fail ArgError { message: "ready: --seen-seq SEQ is required" }
+    }
+    let res = store_ready(root_dir, board_id, handle, seen_seq, opt_value(args, "--commit"), opt_value(args, "--summary"))?
+    let exit_code: u8 = if res.ok { 0 } else { 3 }
+    if json_mode {
+        std.sys.Stdio.write_out("${pretty_json(std.json.encode(res))}\n")?
+        return exit_code
+    }
+    let out = if res.ok {
+        "$handle is ready (seen_seq=$seen_seq, last_seq=${res.last_seq}, converged=${res.converged})\n"
+    } else {
+        "CONFLICT: $handle is not ready (seen_seq=$seen_seq, last_seq=${res.last_seq})\n"
+    }
+    out.push(message_lines("Missed", res.missed))
+    out.push(message_lines("Open reviews", res.open_reviews))
+    out.push(message_lines("FYI", res.fyi))
+    std.sys.Stdio.write_out(out)?
+    exit_code
+}
+
 fn dispatch(args: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed, ArgError, UnknownSeq } {
     let cmd = args[0].clone()
     if cmd == "help" || cmd == "-h" || cmd == "--help" {
         std.sys.Stdio.write_out(HELP)?
         return 0
     }
     if cmd == "--version" || cmd == "-V" {
-        std.sys.Stdio.write_out("locust 0.1.0\n")?
+        std.sys.Stdio.write_out("locust 0.2.0\n")?
         return 0
     }
 
@@ -128,13 +302,19 @@ fn dispatch(args: Vec<str>) -> u8
         return run_mcp(root_dir, board_id)?
     }
 
+    if cmd == "sync" { return cmd_sync(args, pos, root_dir, board_id, json_mode)? }
+    if cmd == "claim" { return cmd_claim(args, pos, root_dir, board_id, json_mode)? }
+    if cmd == "ack" { return cmd_ack(args, pos, root_dir, board_id, json_mode)? }
+    if cmd == "ready" { return cmd_ready(args, pos, root_dir, board_id, json_mode)? }
+
     if cmd == "init" {
         let title = opt_value(args, "--title")
-        let board = store_init(root_dir, board_id, title)?
+        let board = store_init(root_dir, board_id, title, opt_value(args, "--base"))?
         if json_mode {
             std.sys.Stdio.write_out("${pretty_json(std.json.encode(board))}\n")?
         } else {
-            std.sys.Stdio.write_out("Initialized board '${board.id}' (${board.title})\n")?
+            let base = if board.base_commit is .Some(sha) { " at base $sha" } else { "" }
+            std.sys.Stdio.write_out("Initialized board '${board.id}' (${board.title})$base\n")?
         }
         return 0
     }
@@ -162,22 +342,31 @@ fn dispatch(args: Vec<str>) -> u8
 
     if cmd == "post" {
         if pos.len() < 2 {
-            std.sys.Stdio.eprintln("usage: locust post <channel> <message> --from <handle> [--thread ID] [--kind post|finding|blocker|claim|decision]")
+            std.sys.Stdio.eprintln("usage: locust post <channel> <message> --from <handle> [--kind post|finding|review|blocker|claim|decision] [--thread ID] [--reply-to SEQ] [--supersedes SEQ]")
             return 2
         }
-        let channel = pos[0].clone()
+        let channel = normalize_channel(pos[0])
+        if channel.is_empty() { fail ArgError { message: "post: channel is empty" } }
         let body = pos[1].clone()
         let from = if opt_value(args, "--from") is .Some(f) { f } else {
             std.sys.Stdio.eprintln("locust post: --from <handle> is required")
             return 2
         }
         let kind = opt_value(args, "--kind") ?? "post"
-        if !is_valid_kind(kind) || kind == "dm" {
-            std.sys.Stdio.eprintln("locust post: invalid --kind '$kind' (expected post|finding|blocker|claim|decision)")
+        if !is_channel_kind(kind) {
+            std.sys.Stdio.eprintln("locust post: invalid --kind '$kind' (expected post|finding|review|blocker|claim|decision)")
             return 2
         }
         let thread_id = opt_value(args, "--thread")
-        let msg = store_post(root_dir, board_id, channel, from, kind, body, thread_id)?
+        let msg = store_send(root_dir, board_id, Draft {
+            channel,
+            thread_id,
+            from,
+            kind,
+            body,
+            reply_to: opt_seq(args, "--reply-to")?,
+            supersedes: opt_seq(args, "--supersedes")?,
+        })?
         if json_mode {
             std.sys.Stdio.write_out("${pretty_json(std.json.encode(msg))}\n")?
         } else {
@@ -188,7 +377,7 @@ fn dispatch(args: Vec<str>) -> u8
 
     if cmd == "dm" {
         if pos.len() < 2 {
-            std.sys.Stdio.eprintln("usage: locust dm <to> <message> --from <handle> [--board ID] [--thread ID]")
+            std.sys.Stdio.eprintln("usage: locust dm <to> <message> --from <handle> [--kind dm|review|blocker] [--thread ID] [--reply-to SEQ] [--supersedes SEQ]")
             return 2
         }
         let to = pos[0].clone()
@@ -198,7 +387,20 @@ fn dispatch(args: Vec<str>) -> u8
             return 2
         }
         let thread_id = opt_value(args, "--thread")
-        let msg = store_dm(root_dir, board_id, to, from, body, thread_id)?
+        let kind = opt_value(args, "--kind") ?? "dm"
+        if kind != "dm" && !is_review_kind(kind) {
+            fail ArgError { message: "dm: invalid --kind '$kind' (expected dm|review|blocker)" }
+        }
+        let msg = store_send(root_dir, board_id, Draft {
+            channel: "dm",
+            dm_to: .Some(to),
+            thread_id,
+            from,
+            kind,
+            body,
+            reply_to: opt_seq(args, "--reply-to")?,
+            supersedes: opt_seq(args, "--supersedes")?,
+        })?
         if json_mode {
             std.sys.Stdio.write_out("${pretty_json(std.json.encode(msg))}\n")?
         } else {
@@ -213,27 +415,14 @@ fn dispatch(args: Vec<str>) -> u8
             return 2
         }
         let channel = pos[0].clone()
-        let since: u64 = 0
-        if opt_value(args, "--since") is .Some(s) {
-            since = try {
-                std.num.parse_u64(s)?
-            } catch {
-                std.Malformed { .. } => {
-                    std.sys.Stdio.eprintln("locust read: invalid --since '$s'")
-                    return 2
-                },
-                std.Overflow { .. } => {
-                    std.sys.Stdio.eprintln("locust read: --since overflow '$s'")
-                    return 2
-                }
-            }
-        }
+        let since = opt_seq(args, "--since")? ?? 0
         let thread_id = opt_value(args, "--thread")
         let res = store_read(root_dir, board_id, channel, since, thread_id)?
         if json_mode {
             std.sys.Stdio.write_out("${pretty_json(std.json.encode(res))}\n")?
         } else if res.messages.is_empty() {
-            std.sys.Stdio.write_out("(no messages in #$channel)\n")?
+            std.sys.Stdio.write_out("(no messages in #${res.channel})\n")?
+            if res.warning is .Some(warning) { std.sys.Stdio.write_out("warning: $warning\n")? }
         } else {
             let out = ""
             for msg in res.messages {
@@ -271,24 +460,25 @@ fn dispatch(args: Vec<str>) -> u8
         if json_mode {
             std.sys.Stdio.write_out("${pretty_json(std.json.encode(st))}\n")?
         } else {
-            let out = "Board: ${st.board.id} (${st.board.title})\n"
-            out.push("Messages: ${st.message_count} (last_seq=${st.last_seq})\n")
+            let base = if st.base_commit is .Some(sha) { " base=$sha" } else { "" }
+            let out = "Board: ${st.board.id} (${st.board.title})$base\n"
+            out.push("Converged: ${st.converged}\n")
+            out.push("Messages: ${st.message_count} (posts=${st.post_count}, dms=${st.dm_count}, last_seq=${st.last_seq})\n")
             out.push("Roster (${st.agents.len()}):\n")
             for a in st.agents {
-                out.push("  - ${a.handle} [${a.role} / ${a.model}] status=${a.status} cursor=${a.last_seq} unread=${a.unread_count}\n")
+                out.push("  - ${a.handle} [${a.role} / ${a.model}] status=${a.status} cursor=${a.last_seq} unread=${a.unread_count} action_required=${a.unread_action_required} open_reviews=${a.open_review_count}${commit_tag(a.commit)}\n")
+                if a.summary is .Some(text) { out.push("      $text\n") }
             }
-            if !st.blockers.is_empty() {
-                out.push("Blockers (${st.blockers.len()}):\n")
-                for b in st.blockers {
-                    out.push("  ! ${format_message_line(b)}\n")
+            if !st.claims.is_empty() {
+                out.push("Claims (${st.claims.len()}):\n")
+                for claim in st.claims {
+                    out.push("  ${claim_line(claim)}\n")
                 }
             }
-            if !st.decisions.is_empty() {
-                out.push("Decisions (${st.decisions.len()}):\n")
-                for d in st.decisions {
-                    out.push("  * ${format_message_line(d)}\n")
-                }
-            }
+            out.push(conflict_lines(st.claim_conflicts))
+            out.push(message_lines("Open reviews", st.open_reviews))
+            out.push(message_lines("Blockers", st.blockers))
+            out.push(message_lines("Decisions", st.decisions))
             std.sys.Stdio.write_out(out)?
         }
         return 0

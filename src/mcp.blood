@@ -4,9 +4,21 @@ namespace locust
 // Speaks newline-delimited JSON-RPC over stdin/stdout so Claude, Codex, and Gemini
 // harnesses can attach directly to a local Locust board.
 
-const MCP_INIT_RESULT: str = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"locust\",\"version\":\"0.1.0\"}}"
+const MCP_INIT_RESULT: str = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"locust\",\"version\":\"0.2.0\"}}"
 
-const MCP_TOOLS_LIST_RESULT: str = "{\"tools\":[{\"name\":\"board_init\",\"description\":\"Initialize or update a Locust board room.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\",\"description\":\"Board ID (default: default)\"},\"title\":{\"type\":\"string\",\"description\":\"Human-readable board title\"}},\"additionalProperties\":false}},{\"name\":\"board_join\",\"description\":\"Register or update an agent peer on a board.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"handle\":{\"type\":\"string\",\"description\":\"Agent handle (e.g. astra, opus, neon)\"},\"board\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"}},\"required\":[\"handle\"],\"additionalProperties\":false}},{\"name\":\"board_post\",\"description\":\"Post a message to a board channel.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"channel\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"board\":{\"type\":\"string\"},\"thread\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"post\",\"finding\",\"blocker\",\"claim\",\"decision\"]}},\"required\":[\"channel\",\"message\",\"from\"],\"additionalProperties\":false}},{\"name\":\"board_dm\",\"description\":\"Send a private direct message to a peer handle.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"board\":{\"type\":\"string\"},\"thread\":{\"type\":\"string\"}},\"required\":[\"to\",\"message\",\"from\"],\"additionalProperties\":false}},{\"name\":\"board_read\",\"description\":\"Read messages from a channel since an optional sequence number.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"channel\":{\"type\":\"string\"},\"board\":{\"type\":\"string\"},\"since\":{\"type\":\"integer\",\"minimum\":0},\"thread\":{\"type\":\"string\"}},\"required\":[\"channel\"],\"additionalProperties\":false}},{\"name\":\"board_inbox\",\"description\":\"Fetch unread DMs, @mentions, and channel messages for an agent; advances cursor unless peek is true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"handle\":{\"type\":\"string\"},\"board\":{\"type\":\"string\"},\"peek\":{\"type\":\"boolean\"}},\"required\":[\"handle\"],\"additionalProperties\":false}},{\"name\":\"board_status\",\"description\":\"Inspect board roster, message counts, unread counts, blockers, and decisions.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"}},\"additionalProperties\":false}}]}"
+const MCP_TOOL_SYNC: str = "{\"name\":\"board_sync\",\"description\":\"Join or heartbeat, then return everything unread: action_required, fyi, open_reviews, claim_conflicts, peers, base_commit, last_seq. Call at the start of each turn. Advances your cursor unless peek.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"},\"handle\":{\"type\":\"string\",\"description\":\"Your handle\"},\"model\":{\"type\":\"string\"},\"role\":{\"type\":\"string\",\"description\":\"Use coordinator to be left out of convergence\"},\"peek\":{\"type\":\"boolean\"},\"include_superseded\":{\"type\":\"boolean\",\"description\":\"Keep superseded messages in fyi\"}},\"required\":[\"handle\"],\"additionalProperties\":false}}"
+
+const MCP_TOOL_SEND: str = "{\"name\":\"board_send\",\"description\":\"Post to a channel, or privately to one peer when to is set. A review or blocker stays open until board_ack; one that names nobody targets every peer.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"post\",\"dm\",\"finding\",\"review\",\"blocker\",\"decision\",\"claim\"]},\"body\":{\"type\":\"string\"},\"channel\":{\"type\":\"string\",\"description\":\"Default general; ignored when to is set\"},\"to\":{\"type\":\"string\",\"description\":\"Recipient handle; required for dm\"},\"thread_id\":{\"type\":\"string\"},\"reply_to\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"seq being answered\"},\"supersedes\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"seq this message replaces\"},\"mentions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Handles, added to @mentions in body\"}},\"required\":[\"from\",\"kind\",\"body\"],\"additionalProperties\":false}}"
+
+const MCP_TOOL_CLAIM: str = "{\"name\":\"board_claim\",\"description\":\"Claim files or symbols before editing, or release them. Advisory: overlaps come back in claim_conflicts and block convergence.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"src/a.rs, src/, or src/a.rs::symbol\"},\"action\":{\"type\":\"string\",\"enum\":[\"claim\",\"release\"]},\"note\":{\"type\":\"string\"}},\"required\":[\"from\",\"paths\"],\"additionalProperties\":false}}"
+
+const MCP_TOOL_ACK: str = "{\"name\":\"board_ack\",\"description\":\"Resolve an open review or blocker.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"seq\":{\"type\":\"integer\",\"minimum\":0},\"resolution\":{\"type\":\"string\",\"enum\":[\"accepted\",\"fixed\",\"withdrawn\",\"wontfix\"],\"description\":\"Default accepted\"},\"commit\":{\"type\":\"string\",\"description\":\"Resolving commit SHA\"},\"note\":{\"type\":\"string\"}},\"required\":[\"from\",\"seq\"],\"additionalProperties\":false}}"
+
+const MCP_TOOL_READY: str = "{\"name\":\"board_ready\",\"description\":\"Exit barrier: call last, with last_seq from board_sync as seen_seq. ok:false (CONFLICT) lists missed messages and open_reviews to handle before retrying. Sending anything afterwards makes you active again.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"seen_seq\":{\"type\":\"integer\",\"minimum\":0},\"commit\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"}},\"required\":[\"from\",\"seen_seq\"],\"additionalProperties\":false}}"
+
+fn mcp_tools_list_result() -> str {
+    "{\"tools\":[$MCP_TOOL_SYNC,$MCP_TOOL_SEND,$MCP_TOOL_CLAIM,$MCP_TOOL_ACK,$MCP_TOOL_READY]}"
+}
 
 fn mcp_tool_ok(payload_json: str) -> str {
     let items = Vec.new<McpTextContent>()
@@ -20,15 +32,138 @@ fn mcp_tool_err(message: str) -> str {
     std.json.encode(McpToolResult { content: items, is_error: true })
 }
 
-fn handle_mcp_tool(root_dir: str, default_board: str, name: str, args: std.json.Value) -> str
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let board_id = json_str(args, "board") ?? default_board.clone()
-    if !is_valid_id(board_id) {
-        return mcp_tool_err("invalid board id: $board_id")
+fn handle_arg(args: std.json.Value, key: str) -> str fails { ArgError } {
+    let handle = req_str_arg(args, key)?
+    if !is_valid_id(handle) { fail ArgError { message: "invalid $key: $handle" } }
+    handle
+}
+
+fn check_claim_paths(paths: Vec<str>) fails { ArgError } {
+    if paths.is_empty() { fail ArgError { message: "at least one path is required" } }
+    for path in paths {
+        if normalize_claim_path(path).is_empty() { fail ArgError { message: "claim path is empty" } }
     }
+}
+
+fn check_resolution(resolution: str) fails { ArgError } {
+    if !is_valid_resolution(resolution) {
+        fail ArgError { message: "invalid resolution: $resolution (expected accepted|fixed|withdrawn|wontfix)" }
+    }
+}
+
+fn mcp_board_sync(root_dir: str, board_id: str, args: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ArgError } {
+    let handle = handle_arg(args, "handle")?
+    let model = opt_str_arg(args, "model")?
+    let role = opt_str_arg(args, "role")?
+    let peek = bool_arg(args, "peek")?
+    let include_superseded = bool_arg(args, "include_superseded")?
+    std.json.encode(store_sync(root_dir, board_id, handle, model, role, peek, include_superseded)?)
+}
+
+fn mcp_board_send(root_dir: str, board_id: str, args: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ArgError, UnknownSeq } {
+    let from = handle_arg(args, "from")?
+    let kind = req_str_arg(args, "kind")?
+    let alias = opt_str_arg(args, "message")?
+    let body = if opt_str_arg(args, "body")? is .Some(text) { text } else {
+        alias ?? fail ArgError { message: "body is required" }
+    }
+    if !is_channel_kind(kind) && kind != "dm" {
+        fail ArgError { message: "invalid kind: $kind (expected post|dm|finding|review|blocker|decision|claim)" }
+    }
+    let to = opt_str_arg(args, "to")?
+    let channel = opt_str_arg(args, "channel")? ?? "general"
+    if to is .Some(peer) {
+        if !is_valid_id(peer) { fail ArgError { message: "invalid to: $peer" } }
+        channel = "dm"
+        if kind == "post" { kind = "dm" }
+    } else if kind == "dm" {
+        fail ArgError { message: "to is required for kind dm" }
+    }
+    if normalize_channel(channel).is_empty() { fail ArgError { message: "channel is empty" } }
+    let thread_id = opt_str_arg(args, "thread_id")?
+    if thread_id.is_none() { thread_id = opt_str_arg(args, "thread")? }
+    let msg = store_send(root_dir, board_id, Draft {
+        channel,
+        dm_to: to,
+        thread_id,
+        from,
+        kind,
+        body,
+        mentions: str_list_arg(args, "mentions")?,
+        reply_to: opt_seq_arg(args, "reply_to")?,
+        supersedes: opt_seq_arg(args, "supersedes")?,
+    })?
+    std.json.encode(SendResult {
+        seq: msg.seq,
+        id: msg.id.clone(),
+        last_seq: msg.seq,
+        channel: msg.channel.clone(),
+        kind: msg.kind.clone(),
+        supersedes: msg.supersedes,
+    })
+}
+
+fn mcp_board_claim(root_dir: str, board_id: str, args: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ArgError } {
+    let from = handle_arg(args, "from")?
+    let paths = str_list_arg(args, "paths")?
+    if opt_str_arg(args, "path")? is .Some(path) { paths.push(path) }
+    check_claim_paths(paths)?
+    let action = opt_str_arg(args, "action")? ?? "claim"
+    if action != "claim" && action != "release" {
+        fail ArgError { message: "invalid action: $action (expected claim|release)" }
+    }
+    let note = opt_str_arg(args, "note")?
+    std.json.encode(store_claim(root_dir, board_id, from, paths, action == "release", note)?)
+}
+
+fn mcp_board_ack(root_dir: str, board_id: str, args: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ArgError, UnknownSeq } {
+    let from = handle_arg(args, "from")?
+    let seq = req_seq_arg(args, "seq")?
+    let resolution = opt_str_arg(args, "resolution")? ?? "accepted"
+    check_resolution(resolution)?
+    let commit = opt_str_arg(args, "commit")?
+    let note = opt_str_arg(args, "note")?
+    std.json.encode(store_ack(root_dir, board_id, seq, from, resolution, commit, note)?)
+}
+
+fn mcp_board_ready(root_dir: str, board_id: str, args: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ArgError } {
+    let from = handle_arg(args, "from")?
+    let seen_seq = req_seq_arg(args, "seen_seq")?
+    let commit = opt_str_arg(args, "commit")?
+    let summary = opt_str_arg(args, "summary")?
+    std.json.encode(store_ready(root_dir, board_id, from, seen_seq, commit, summary)?)
+}
+
+/// A failed tool call is reported to the caller; it must not end the server.
+fn handle_mcp_tool(root_dir: str, default_board: str, name: str, args: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let board_id = opt_str_arg(args, "board")? ?? default_board.clone()
+        if !is_valid_id(board_id) { fail ArgError { message: "invalid board id: $board_id" } }
+        if name == "board_sync" { return mcp_tool_ok(mcp_board_sync(root_dir, board_id, args)?) }
+        if name == "board_send" { return mcp_tool_ok(mcp_board_send(root_dir, board_id, args)?) }
+        if name == "board_claim" { return mcp_tool_ok(mcp_board_claim(root_dir, board_id, args)?) }
+        if name == "board_ack" { return mcp_tool_ok(mcp_board_ack(root_dir, board_id, args)?) }
+        if name == "board_ready" { return mcp_tool_ok(mcp_board_ready(root_dir, board_id, args)?) }
+        handle_legacy_mcp_tool(root_dir, board_id, name, args)?
+    } catch {
+        ArgError { message } => mcp_tool_err(message),
+        UnknownSeq { seq } => mcp_tool_err("seq #$seq is not on this board"),
+        std.sys.IoError { path, kind } => mcp_tool_err("$path: $kind")
+    }
+}
+
+/// v0.1 tools, no longer advertised by `tools/list` but still answered.
+fn handle_legacy_mcp_tool(root_dir: str, board_id: str, name: str, args: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, UnknownSeq } {
     if name == "board_init" {
         let title = json_str(args, "title")
-        let board = store_init(root_dir, board_id, title)?
+        let board = store_init(root_dir, board_id, title, json_str(args, "base_commit"))?
         return mcp_tool_ok(std.json.encode(board))
     }
     if name == "board_join" {
@@ -52,11 +187,11 @@ fn handle_mcp_tool(root_dir: str, default_board: str, name: str, args: std.json.
             return mcp_tool_err("from is required")
         }
         let kind = json_str(args, "kind") ?? "post"
-        if !is_valid_kind(kind) || kind == "dm" {
-            return mcp_tool_err("invalid kind: $kind (expected post|finding|blocker|claim|decision)")
+        if !is_channel_kind(kind) {
+            return mcp_tool_err("invalid kind: $kind (expected post|finding|review|blocker|claim|decision)")
         }
         let thread_id = json_str(args, "thread")
-        let msg = store_post(root_dir, board_id, channel, from, kind, body, thread_id)?
+        let msg = store_send(root_dir, board_id, Draft { channel, thread_id, from, kind, body })?
         return mcp_tool_ok(std.json.encode(msg))
     }
     if name == "board_dm" {
@@ -70,7 +205,7 @@ fn handle_mcp_tool(root_dir: str, default_board: str, name: str, args: std.json.
             return mcp_tool_err("from is required")
         }
         let thread_id = json_str(args, "thread")
-        let msg = store_dm(root_dir, board_id, to, from, body, thread_id)?
+        let msg = store_send(root_dir, board_id, Draft { channel: "dm", dm_to: .Some(to), thread_id, from, kind: "dm", body })?
         return mcp_tool_ok(std.json.encode(msg))
     }
     if name == "board_read" {
@@ -98,7 +233,7 @@ fn handle_mcp_tool(root_dir: str, default_board: str, name: str, args: std.json.
 }
 
 fn handle_mcp_line(root_dir: str, default_board: str, line: str) -> Option<str>
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock } {
     let trimmed = line.trim()
     if trimmed.is_empty() { return .None }
     let req = try {
@@ -123,7 +258,7 @@ fn handle_mcp_line(root_dir: str, default_board: str, line: str) -> Option<str>
         return .Some(rpc_ok_json(id_json, "{}"))
     }
     if method == "tools/list" {
-        return .Some(rpc_ok_json(id_json, MCP_TOOLS_LIST_RESULT))
+        return .Some(rpc_ok_json(id_json, mcp_tools_list_result()))
     }
     if method == "tools/call" {
         let params = if req.get_view("params") is .Some(p) { p } else {
@@ -133,9 +268,9 @@ fn handle_mcp_line(root_dir: str, default_board: str, line: str) -> Option<str>
             return .Some(rpc_err_json(id_json, -32602, "Invalid params: missing tool name"))
         }
         let result_json = if params.get_view("arguments") is .Some(a) {
-            handle_mcp_tool(root_dir, default_board, tool_name, a)?
+            handle_mcp_tool(root_dir, default_board, tool_name, a)
         } else {
-            handle_mcp_tool(root_dir, default_board, tool_name, std.json.Value.Null)?
+            handle_mcp_tool(root_dir, default_board, tool_name, std.json.Value.Null)
         }
         return .Some(rpc_ok_json(id_json, result_json))
     }
@@ -173,7 +308,7 @@ fn run_mcp(root_dir: str, default_board: str) -> u8
                 }
                 pending = rest
                 let line = try { line_bytes.to_str()? } catch { std.Malformed { .. } => "" }
-                if handle_mcp_line(root_dir, default_board, line)? is .Some(reply) {
+                if handle_mcp_line(root_dir, default_board, line) is .Some(reply) {
                     std.sys.Stdio.write_out("$reply\n")?
                 }
             } else {
@@ -184,7 +319,7 @@ fn run_mcp(root_dir: str, default_board: str) -> u8
     // Flush any trailing line without final newline on EOF.
     if !pending.is_empty() {
         let line = try { pending.to_str()? } catch { std.Malformed { .. } => "" }
-        if handle_mcp_line(root_dir, default_board, line)? is .Some(reply) {
+        if handle_mcp_line(root_dir, default_board, line) is .Some(reply) {
             std.sys.Stdio.write_out("$reply\n")?
         }
     }

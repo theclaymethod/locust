@@ -6,7 +6,12 @@ namespace locust
 //   - `events.jsonl` (append-only Message stream, one JSON object per line)
 //   - `agents.json`  (Vec<Agent>)
 //   - `cursors.json` (Vec<Cursor>)
+//   - `claims.json`  (Vec<Claim>)
 //   - `.lock`        (OS exclusive lock guarding every read-modify-write)
+
+/// A `supersedes`, `reply_to`, or ack target that is not on the board.
+@derive(Copy)
+struct UnknownSeq { seq: u64 }
 
 fn now_rfc3339() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(std.sys.Clock.wall())
@@ -32,6 +37,10 @@ fn cursors_path(root_dir: str, board_id: str) -> str {
     std.path.join(board_dir(root_dir, board_id), "cursors.json")
 }
 
+fn claims_path(root_dir: str, board_id: str) -> str {
+    std.path.join(board_dir(root_dir, board_id), "claims.json")
+}
+
 fn lock_path(root_dir: str, board_id: str) -> str {
     std.path.join(board_dir(root_dir, board_id), ".lock")
 }
@@ -50,45 +59,55 @@ fn open_board_lock(root_dir: str, board_id: str) -> std.os.Fd
     fd
 }
 
+/// Unreadable content fails instead of reading as empty, so `ready` can never pass on a
+/// board it could not see.
 fn read_text_opt(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     if !std.sys.Fs.exists(path)? { return "" }
     try {
         std.sys.Fs.read_text(path)?
     } catch {
-        std.Malformed { .. } => "",
-        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => fail std.sys.IoError { path: path.clone(), kind: .Invalid },
+        std.sys.IoError { path: p, kind } => fail std.sys.IoError { path: p, kind }
     }
 }
 
 fn read_board_unlocked(root_dir: str, board_id: str) -> Option<Board>
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let raw = read_text_opt(board_meta_path(root_dir, board_id))?
+    let path = board_meta_path(root_dir, board_id)
+    let raw = read_text_opt(path)?
     if raw.trim().is_empty() { return .None }
     try {
         .Some(std.json.decode<Board>(raw)?)
     } catch {
-        std.json.Bad { .. } => .None
+        std.json.Bad { .. } => fail std.sys.IoError { path: path.clone(), kind: .Invalid }
     }
 }
 
-fn ensure_board_unlocked(root_dir: str, board_id: str, title: Option<str>) -> Board
+fn write_board_unlocked(root_dir: str, board_id: str, board: Board)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(board_meta_path(root_dir, board_id), "${std.json.encode(board)}\n")?
+}
+
+/// Creates the board if missing. A given `title` or `base_commit` replaces the stored one.
+fn ensure_board_unlocked(root_dir: str, board_id: str, title: Option<str>, base_commit: Option<str>) -> Board
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    if read_board_unlocked(root_dir, board_id)? is .Some(existing) {
-        if title is .Some(new_title) {
-            if !new_title.is_empty() && new_title != existing.title {
-                let updated = Board { id: existing.id, title: new_title.clone(), created_at: existing.created_at }
-                std.sys.write_text(board_meta_path(root_dir, board_id), "${std.json.encode(updated)}\n")?
-                return updated
-            }
-        }
-        return existing
-    }
-    let board = Board {
+    let existing = read_board_unlocked(root_dir, board_id)?
+    let is_new = existing.is_none()
+    let board = existing ?? Board {
         id: board_id.clone(),
-        title: title.clone() ?? board_id.clone(),
+        title: board_id.clone(),
         created_at: now_rfc3339(),
     }
-    std.sys.write_text(board_meta_path(root_dir, board_id), "${std.json.encode(board)}\n")?
+    let changed = is_new
+    if title is .Some(text) && !text.is_empty() {
+        board.title = text.clone()
+        changed = true
+    }
+    if base_commit is .Some(sha) && !sha.is_empty() {
+        board.base_commit = .Some(sha.clone())
+        changed = true
+    }
+    if changed { write_board_unlocked(root_dir, board_id, board)? }
     board
 }
 
@@ -105,7 +124,7 @@ fn read_agents_unlocked(root_dir: str, board_id: str) -> Vec<Agent>
 
 fn write_agents_unlocked(root_dir: str, board_id: str, agents: Vec<Agent>)
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.write_text(agents_path(root_dir, board_id), "${std.json.encode(agents)}\n")?
+    std.sys.Fs.write_atomic(agents_path(root_dir, board_id), "${std.json.encode(agents)}\n")?
 }
 
 fn read_cursors_unlocked(root_dir: str, board_id: str) -> Vec<Cursor>
@@ -121,7 +140,7 @@ fn read_cursors_unlocked(root_dir: str, board_id: str) -> Vec<Cursor>
 
 fn write_cursors_unlocked(root_dir: str, board_id: str, cursors: Vec<Cursor>)
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.write_text(cursors_path(root_dir, board_id), "${std.json.encode(cursors)}\n")?
+    std.sys.Fs.write_atomic(cursors_path(root_dir, board_id), "${std.json.encode(cursors)}\n")?
 }
 
 fn read_messages_unlocked(root_dir: str, board_id: str) -> Vec<Message>
@@ -141,35 +160,81 @@ fn read_messages_unlocked(root_dir: str, board_id: str) -> Vec<Message>
     msgs
 }
 
-fn touch_agent_unlocked(root_dir: str, board_id: str, handle: str, ts: str)
+fn read_claims_unlocked(root_dir: str, board_id: str) -> Vec<Claim>
     needs { std.sys.Fs } fails { std.sys.IoError } {
-    let agents = read_agents_unlocked(root_dir, board_id)?
-    let changed = false
-    let next = Vec.new<Agent>()
-    for a in agents {
-        if a.handle == handle {
-            next.push(Agent {
-                handle: a.handle.clone(),
-                model: a.model.clone(),
-                role: a.role.clone(),
-                status: "active",
-                last_seen: ts.clone(),
-            })
-            changed = true
-        } else {
-            next.push(a.clone())
-        }
-    }
-    if changed {
-        write_agents_unlocked(root_dir, board_id, next)?
+    let path = claims_path(root_dir, board_id)
+    let raw = read_text_opt(path)?
+    if raw.trim().is_empty() { return Vec.new<Claim>() }
+    try {
+        std.json.decode<Vec<Claim>>(raw)?
+    } catch {
+        std.json.Bad { .. } => fail std.sys.IoError { path: path.clone(), kind: .Invalid }
     }
 }
 
-fn cursor_for(cursors: Vec<Cursor>, handle: str) -> u64 {
-    for c in cursors {
-        if c.agent == handle { return c.last_seq }
+/// Fields left `.None` keep the agent's current value.
+struct AgentPatch {
+    model: Option<str> = .None,
+    role: Option<str> = .None,
+    status: Option<str> = .None,
+    commit: Option<str> = .None,
+    summary: Option<str> = .None,
+}
+
+fn patched_agent(agent: Agent, patch: AgentPatch, ts: str) -> Agent {
+    Agent {
+        handle: agent.handle.clone(),
+        model: patch.model.clone() ?? agent.model.clone(),
+        role: patch.role.clone() ?? agent.role.clone(),
+        status: patch.status.clone() ?? agent.status.clone(),
+        last_seen: ts.clone(),
+        commit: if patch.commit.is_some() { patch.commit.clone() } else { agent.commit.clone() },
+        summary: if patch.summary.is_some() { patch.summary.clone() } else { agent.summary.clone() },
     }
-    0
+}
+
+/// Heartbeats an agent that has already joined. Unknown handles are left unregistered.
+fn touch_agent_unlocked(root_dir: str, board_id: str, handle: str, patch: AgentPatch)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let agents = read_agents_unlocked(root_dir, board_id)?
+    let ts = now_rfc3339()
+    for i in 0..agents.len() {
+        if agents[i].handle == handle {
+            agents[i] = patched_agent(agents[i], patch, ts)
+            write_agents_unlocked(root_dir, board_id, agents)?
+            return
+        }
+    }
+}
+
+fn register_agent_unlocked(root_dir: str, board_id: str, handle: str, patch: AgentPatch) -> Agent
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let agents = read_agents_unlocked(root_dir, board_id)?
+    let ts = now_rfc3339()
+    for i in 0..agents.len() {
+        if agents[i].handle == handle {
+            let updated = patched_agent(agents[i], patch, ts)
+            agents[i] = updated.clone()
+            write_agents_unlocked(root_dir, board_id, agents)?
+            return updated
+        }
+    }
+    let blank = Agent {
+        handle: handle.clone(),
+        model: "unknown",
+        role: "peer",
+        status: "active",
+        last_seen: ts.clone(),
+    }
+    let agent = patched_agent(blank, patch, ts)
+    agents.push(agent.clone())
+    write_agents_unlocked(root_dir, board_id, agents)?
+    agent
+}
+
+/// Reading keeps a `ready` status unless it surfaced something the agent must act on.
+fn status_after_reading(surfaced_action: bool) -> Option<str> {
+    if surfaced_action { .Some("active") } else { .None }
 }
 
 fn set_cursor_unlocked(root_dir: str, board_id: str, handle: str, last_seq: u64)
@@ -191,58 +256,28 @@ fn set_cursor_unlocked(root_dir: str, board_id: str, handle: str, last_seq: u64)
     write_cursors_unlocked(root_dir, board_id, updated)?
 }
 
-fn store_init(root_dir: str, board_id: str, title: Option<str>) -> Board
+fn store_init(root_dir: str, board_id: str, title: Option<str>, base_commit: Option<str>) -> Board
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let lock_fd = open_board_lock(root_dir, board_id)?
     defer std.sys.Fs.close_quiet(move lock_fd)
-    ensure_board_unlocked(root_dir, board_id, title)?
+    ensure_board_unlocked(root_dir, board_id, title, base_commit)?
 }
 
 fn store_join(root_dir: str, board_id: str, handle: str, model: str, role: str) -> Agent
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let lock_fd = open_board_lock(root_dir, board_id)?
     defer std.sys.Fs.close_quiet(move lock_fd)
-    let _ = ensure_board_unlocked(root_dir, board_id, .None)?
-    let ts = now_rfc3339()
-    let agent = Agent {
-        handle: handle.clone(),
-        model: model.clone(),
-        role: role.clone(),
-        status: "active",
-        last_seen: ts,
-    }
-    let agents = read_agents_unlocked(root_dir, board_id)?
-    let next = Vec.new<Agent>()
-    let found = false
-    for a in agents {
-        if a.handle == handle {
-            next.push(agent.clone())
-            found = true
-        } else {
-            next.push(a.clone())
-        }
-    }
-    if !found {
-        next.push(agent.clone())
-    }
-    write_agents_unlocked(root_dir, board_id, next)?
-    agent
+    let _ = ensure_board_unlocked(root_dir, board_id, .None, .None)?
+    register_agent_unlocked(root_dir, board_id, handle, AgentPatch {
+        model: .Some(model.clone()),
+        role: .Some(role.clone()),
+        status: .Some("active"),
+    })?
 }
 
-fn append_message_locked(
-    root_dir: str,
-    board_id: str,
-    channel: str,
-    dm_to: Option<str>,
-    thread_id: Option<str>,
-    from: str,
-    kind: str,
-    body: str,
-) -> Message
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let lock_fd = open_board_lock(root_dir, board_id)?
-    defer std.sys.Fs.close_quiet(move lock_fd)
-    let _ = ensure_board_unlocked(root_dir, board_id, .None)?
+fn append_unlocked(root_dir: str, board_id: str, draft: Draft) -> Message
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, UnknownSeq } {
+    let _ = ensure_board_unlocked(root_dir, board_id, .None, .None)?
 
     let path = events_path(root_dir, board_id)
     let fd: std.os.Fd = std.sys.Fs.open_mode_os(
@@ -256,65 +291,137 @@ fn append_message_locked(
     while std.sys.Fs.read_some(fd, mut history)? > 0 {}
     let size = history.len()
     let torn = size > 0 && history.view_of()[size - 1] != '\n'
-    let raw = try { history.to_str()? } catch { std.Malformed { .. } => "" }
+    let raw = try { history.to_str()? } catch {
+        std.Malformed { .. } => fail std.sys.IoError { path: path.clone(), kind: .Invalid }
+    }
 
-    let max_seq: u64 = 0
+    let known = Set.new<u64>()
+    let last: u64 = 0
     for line in raw.lines() {
         let trimmed = line.trim()
         if trimmed.is_empty() { continue }
         try {
             let prev = std.json.decode<Message>(trimmed)?
-            if prev.seq > max_seq { max_seq = prev.seq }
+            if prev.seq > last { last = prev.seq }
+            let _ = known.insert(prev.seq)
         } catch {
             std.json.Bad { .. } => continue
         }
     }
+    if draft.reply_to is .Some(target) && !known.contains(target) { fail UnknownSeq { seq: target } }
+    if draft.supersedes is .Some(target) && !known.contains(target) { fail UnknownSeq { seq: target } }
 
-    let seq = max_seq + 1
-    let ts = now_rfc3339()
+    let seq = last + 1
     let msg = Message {
         seq,
         id: "msg-$seq",
         board_id: board_id.clone(),
-        channel: channel.clone(),
-        dm_to: dm_to.clone(),
-        thread_id: thread_id.clone(),
-        from: from.clone(),
-        kind: kind.clone(),
-        body: body.clone(),
-        mentions: extract_mentions(body),
-        ts: ts.clone(),
+        channel: normalize_channel(draft.channel),
+        dm_to: draft.dm_to.clone(),
+        thread_id: draft.thread_id.clone(),
+        from: draft.from.clone(),
+        kind: draft.kind.clone(),
+        body: draft.body.clone(),
+        mentions: if draft.kind == "ack" { Vec.new<str>() } else { merge_mentions(draft.mentions, draft.body) },
+        ts: now_rfc3339(),
+        reply_to: draft.reply_to,
+        supersedes: draft.supersedes,
+        resolution: draft.resolution.clone(),
+        commit: draft.commit.clone(),
     }
     let encoded = std.json.encode(msg)
     let entry = if torn { "\n$encoded\n" } else { "$encoded\n" }
     let _ = std.sys.Fs.write_at(fd, size, entry)?
-    touch_agent_unlocked(root_dir, board_id, from, ts)?
+    touch_agent_unlocked(root_dir, board_id, draft.from, AgentPatch {
+        status: .Some("active"),
+        commit: draft.commit.clone(),
+    })?
     msg
 }
 
-fn store_post(
-    root_dir: str,
-    board_id: str,
-    channel: str,
-    from: str,
-    kind: str,
-    body: str,
-    thread_id: Option<str>,
-) -> Message
-    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    append_message_locked(root_dir, board_id, channel, .None, thread_id, from, kind, body)?
+fn store_send(root_dir: str, board_id: str, draft: Draft) -> Message
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, UnknownSeq } {
+    let lock_fd = open_board_lock(root_dir, board_id)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    append_unlocked(root_dir, board_id, draft)?
 }
 
-fn store_dm(
+fn store_ack(
     root_dir: str,
     board_id: str,
-    to: str,
+    seq: u64,
     from: str,
-    body: str,
-    thread_id: Option<str>,
-) -> Message
+    resolution: str,
+    commit: Option<str>,
+    note: Option<str>,
+) -> AckResult
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, UnknownSeq } {
+    let lock_fd = open_board_lock(root_dir, board_id)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let channel: Option<str> = .None
+    for msg in read_messages_unlocked(root_dir, board_id)? {
+        if msg.seq == seq { channel = .Some(msg.channel.clone()) }
+    }
+    let .Some(target_channel) = channel else { fail UnknownSeq { seq } }
+    let ack = append_unlocked(root_dir, board_id, Draft {
+        channel: target_channel.clone(),
+        from: from.clone(),
+        kind: "ack",
+        body: note.clone() ?? "",
+        reply_to: .Some(seq),
+        resolution: .Some(resolution.clone()),
+        commit: commit.clone(),
+    })?
+    let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
+    AckResult {
+        seq,
+        ack_seq: ack.seq,
+        from: from.clone(),
+        resolution: resolution.clone(),
+        commit: commit.clone(),
+        note: note.clone(),
+        open_reviews_remaining: open_reviews_for(all, from).len(),
+    }
+}
+
+/// Claims or releases `paths` for `handle`. Claims are advisory: overlaps are reported, not refused.
+fn store_claim(
+    root_dir: str,
+    board_id: str,
+    handle: str,
+    paths: Vec<str>,
+    release: bool,
+    note: Option<str>,
+) -> ClaimResult
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    append_message_locked(root_dir, board_id, "dm", .Some(to.clone()), thread_id, from, "dm", body)?
+    let lock_fd = open_board_lock(root_dir, board_id)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let _ = ensure_board_unlocked(root_dir, board_id, .None, .None)?
+    let targets = Vec.new<str>()
+    for raw in paths {
+        let path = normalize_claim_path(raw)
+        if !targets.contains(path) { targets.push(path) }
+    }
+    let ledger = Vec.new<Claim>()
+    for claim in read_claims_unlocked(root_dir, board_id)? {
+        if claim.handle != handle || !targets.contains(claim.path) { ledger.push(claim.clone()) }
+    }
+    if !release {
+        let ts = now_rfc3339()
+        for path in targets {
+            ledger.push(Claim { path: path.clone(), handle: handle.clone(), note: note.clone(), ts: ts.clone() })
+        }
+    }
+    std.sys.Fs.write_atomic(claims_path(root_dir, board_id), "${std.json.encode(ledger)}\n")?
+    touch_agent_unlocked(root_dir, board_id, handle, AgentPatch { status: .Some("active") })?
+    ClaimResult {
+        board_id: board_id.clone(),
+        handle: handle.clone(),
+        action: if release { "release" } else { "claim" },
+        paths: targets,
+        claim_conflicts: find_claim_conflicts(ledger),
+        claims: ledger,
+    }
 }
 
 fn store_read(
@@ -327,16 +434,18 @@ fn store_read(
     needs { std.sys.Fs } fails { std.sys.IoError } {
     let lock_fd = open_board_lock(root_dir, board_id)?
     defer std.sys.Fs.close_quiet(move lock_fd)
-    let all = read_messages_unlocked(root_dir, board_id)?
+    let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
+    let name = normalize_channel(channel)
     let matched = Vec.new<Message>()
     for msg in all {
-        if message_matches_channel(msg, channel, since, thread_id.clone()) {
+        if message_matches_channel(msg, name, since, thread_id) {
             matched.push(msg.clone())
         }
     }
     ReadResult {
         board_id: board_id.clone(),
-        channel: channel.clone(),
+        warning: empty_channel_warning(all, name),
+        channel: name,
         since,
         thread_id: thread_id.clone(),
         messages: matched,
@@ -352,22 +461,21 @@ fn store_inbox(
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let lock_fd = open_board_lock(root_dir, board_id)?
     defer std.sys.Fs.close_quiet(move lock_fd)
-    let cursors = read_cursors_unlocked(root_dir, board_id)?
-    let cursor_before = cursor_for(cursors, handle)
-    let all = read_messages_unlocked(root_dir, board_id)?
+    let cursor_before = cursor_for(read_cursors_unlocked(root_dir, board_id)?, handle)
+    let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
     let unread = Vec.new<Message>()
-    let max_seq = cursor_before
+    let surfaced_action = false
     for msg in all {
-        if msg.seq > max_seq { max_seq = msg.seq }
         if message_visible_to_inbox(msg, handle, cursor_before) {
+            if is_action_required_for(msg, handle, all) { surfaced_action = true }
             unread.push(msg.clone())
         }
     }
-    let cursor_after = if peek { cursor_before } else { max_seq }
-    if !peek && cursor_after > cursor_before {
+    let cursor_after = if peek { cursor_before } else { std.num.max(cursor_before, max_seq(all)) }
+    if cursor_after > cursor_before {
         set_cursor_unlocked(root_dir, board_id, handle, cursor_after)?
     }
-    touch_agent_unlocked(root_dir, board_id, handle, now_rfc3339())?
+    touch_agent_unlocked(root_dir, board_id, handle, AgentPatch { status: status_after_reading(surfaced_action) })?
     InboxResult {
         board_id: board_id.clone(),
         agent: handle.clone(),
@@ -378,50 +486,150 @@ fn store_inbox(
     }
 }
 
+/// Joins or heartbeats `handle` and returns everything it has not read, in one call.
+fn store_sync(
+    root_dir: str,
+    board_id: str,
+    handle: str,
+    model: Option<str>,
+    role: Option<str>,
+    peek: bool,
+    include_superseded: bool,
+) -> SyncResult
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let lock_fd = open_board_lock(root_dir, board_id)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let board = ensure_board_unlocked(root_dir, board_id, .None, .None)?
+    let cursor_before = cursor_for(read_cursors_unlocked(root_dir, board_id)?, handle)
+    let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
+    let action_required = Vec.new<Message>()
+    let fyi = Vec.new<Message>()
+    let superseded_omitted: u64 = 0
+    for msg in all {
+        if !message_visible_to_inbox(msg, handle, cursor_before) { continue }
+        if is_action_required_for(msg, handle, all) {
+            action_required.push(msg.clone())
+        } else if msg.superseded_by.is_some() && !include_superseded {
+            superseded_omitted += 1
+        } else {
+            fyi.push(msg.clone())
+        }
+    }
+    let last_seq = max_seq(all)
+    let cursor_after = if peek { cursor_before } else { std.num.max(cursor_before, last_seq) }
+    if cursor_after > cursor_before {
+        set_cursor_unlocked(root_dir, board_id, handle, cursor_after)?
+    }
+    let _ = register_agent_unlocked(root_dir, board_id, handle, AgentPatch {
+        model: model.clone(),
+        role: role.clone(),
+        status: status_after_reading(!action_required.is_empty()),
+    })?
+
+    let own_conflicts = Vec.new<ClaimConflict>()
+    for conflict in find_claim_conflicts(read_claims_unlocked(root_dir, board_id)?) {
+        if conflict.holders.contains(handle) { own_conflicts.push(conflict.clone()) }
+    }
+    let cursors = read_cursors_unlocked(root_dir, board_id)?
+    let peers = Vec.new<Peer>()
+    for a in read_agents_unlocked(root_dir, board_id)? {
+        peers.push(Peer {
+            handle: a.handle.clone(),
+            role: a.role.clone(),
+            status: a.status.clone(),
+            last_seq: cursor_for(cursors, a.handle),
+            commit: a.commit.clone(),
+        })
+    }
+    SyncResult {
+        board_id: board_id.clone(),
+        handle: handle.clone(),
+        base_commit: board.base_commit.clone(),
+        cursor_before,
+        cursor_after,
+        last_seq,
+        peek,
+        action_required,
+        fyi,
+        superseded_omitted,
+        open_reviews: open_reviews_for(all, handle),
+        claim_conflicts: own_conflicts,
+        peers,
+    }
+}
+
+fn load_status_unlocked(root_dir: str, board_id: str) -> BoardStatus
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let board = ensure_board_unlocked(root_dir, board_id, .None, .None)?
+    let agents = read_agents_unlocked(root_dir, board_id)?
+    let cursors = read_cursors_unlocked(root_dir, board_id)?
+    let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
+    let claims = read_claims_unlocked(root_dir, board_id)?
+    build_status(board, agents, cursors, all, claims)
+}
+
 fn store_status(root_dir: str, board_id: str) -> BoardStatus
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let lock_fd = open_board_lock(root_dir, board_id)?
     defer std.sys.Fs.close_quiet(move lock_fd)
-    let board = ensure_board_unlocked(root_dir, board_id, .None)?
-    let agents = read_agents_unlocked(root_dir, board_id)?
-    let cursors = read_cursors_unlocked(root_dir, board_id)?
-    let all = read_messages_unlocked(root_dir, board_id)?
+    load_status_unlocked(root_dir, board_id)?
+}
 
-    let last_seq: u64 = 0
-    let blockers = Vec.new<Message>()
-    let decisions = Vec.new<Message>()
+/// Marks `handle` ready only if nothing after `seen_seq` needs it and no review is open against
+/// it. The check and the write share one lock, so a message cannot land between them.
+fn store_ready(
+    root_dir: str,
+    board_id: str,
+    handle: str,
+    seen_seq: u64,
+    commit: Option<str>,
+    summary: Option<str>,
+) -> ReadyResult
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let lock_fd = open_board_lock(root_dir, board_id)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let _ = ensure_board_unlocked(root_dir, board_id, .None, .None)?
+    let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
+    let last_seq = max_seq(all)
+    let missed = Vec.new<Message>()
+    let fyi = Vec.new<Message>()
     for msg in all {
-        if msg.seq > last_seq { last_seq = msg.seq }
-        if msg.kind == "blocker" { blockers.push(msg.clone()) }
-        if msg.kind == "decision" { decisions.push(msg.clone()) }
-    }
-
-    let roster = Vec.new<AgentStatus>()
-    for a in agents {
-        let cseq = cursor_for(cursors.clone(), a.handle)
-        let unread_count: u64 = 0
-        for msg in all {
-            if message_visible_to_inbox(msg, a.handle, cseq) {
-                unread_count = unread_count + 1
-            }
+        if msg.seq <= seen_seq { continue }
+        if is_action_required_for(msg, handle, all) {
+            missed.push(msg.clone())
+        } else if msg.kind != "ack" && message_visible_to_inbox(msg, handle, seen_seq) {
+            fyi.push(msg.clone())
         }
-        roster.push(AgentStatus {
-            handle: a.handle.clone(),
-            model: a.model.clone(),
-            role: a.role.clone(),
-            status: a.status.clone(),
-            last_seen: a.last_seen.clone(),
-            last_seq: cseq,
-            unread_count,
-        })
     }
-
-    BoardStatus {
-        board,
-        message_count: all.len(),
+    let open_reviews = open_reviews_for(all, handle)
+    let ok = missed.is_empty() && open_reviews.is_empty()
+    let converged = false
+    if ok {
+        let _ = register_agent_unlocked(root_dir, board_id, handle, AgentPatch {
+            status: .Some("ready"),
+            commit: commit.clone(),
+            summary: summary.clone(),
+        })?
+        // A seen_seq past the end of the board must not hide messages that do not exist yet.
+        let seen = std.num.min(seen_seq, last_seq)
+        if seen > cursor_for(read_cursors_unlocked(root_dir, board_id)?, handle) {
+            set_cursor_unlocked(root_dir, board_id, handle, seen)?
+        }
+        converged = load_status_unlocked(root_dir, board_id)?.converged
+    } else {
+        touch_agent_unlocked(root_dir, board_id, handle, AgentPatch { status: .Some("active") })?
+    }
+    ReadyResult {
+        ok,
+        reason: if ok { .None } else { .Some("CONFLICT") },
+        handle: handle.clone(),
+        seen_seq,
         last_seq,
-        agents: roster,
-        blockers,
-        decisions,
+        commit: commit.clone(),
+        summary: summary.clone(),
+        converged,
+        missed,
+        open_reviews,
+        fyi,
     }
 }

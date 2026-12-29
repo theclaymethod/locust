@@ -41,6 +41,62 @@ fn json_bool(obj: std.json.Value, key: str) -> Option<bool> {
     .None
 }
 
+/// A caller mistake in a CLI flag or tool argument.
+struct ArgError { message: str }
+
+fn arg_view(args: std.json.Value, key: str) -> Option<view std.json.Value> {
+    if args.get_view(key) is .Some(value) {
+        if !value.is_null() { return .Some(value) }
+    }
+    .None
+}
+
+fn opt_str_arg(args: std.json.Value, key: str) -> Option<str> fails { ArgError } {
+    let .Some(value) = arg_view(args, key) else { return .None }
+    let .Some(text) = value.as_str() else { fail ArgError { message: "$key must be a string" } }
+    .Some(text)
+}
+
+fn req_str_arg(args: std.json.Value, key: str) -> str fails { ArgError } {
+    let .Some(text) = opt_str_arg(args, key)? else { fail ArgError { message: "$key is required" } }
+    text
+}
+
+fn opt_seq_arg(args: std.json.Value, key: str) -> Option<u64> fails { ArgError } {
+    let .Some(value) = arg_view(args, key) else { return .None }
+    let .Some(seq) = value.as_u64() else { fail ArgError { message: "$key must be a non-negative integer" } }
+    .Some(seq)
+}
+
+fn req_seq_arg(args: std.json.Value, key: str) -> u64 fails { ArgError } {
+    let .Some(seq) = opt_seq_arg(args, key)? else { fail ArgError { message: "$key is required" } }
+    seq
+}
+
+fn bool_arg(args: std.json.Value, key: str) -> bool fails { ArgError } {
+    let .Some(value) = arg_view(args, key) else { return false }
+    let .Some(flag) = value.as_bool() else { fail ArgError { message: "$key must be a boolean" } }
+    flag
+}
+
+/// Reads a string array; a lone string counts as one element.
+fn str_list_arg(args: std.json.Value, key: str) -> Vec<str> fails { ArgError } {
+    let items = Vec.new<str>()
+    let .Some(value) = arg_view(args, key) else { return items }
+    if value.as_str() is .Some(text) {
+        items.push(text)
+        return items
+    }
+    if !value.is_array() { fail ArgError { message: "$key must be an array of strings" } }
+    for i in 0..value.len() {
+        if value.at_view(i) is .Some(item) {
+            let .Some(text) = item.as_str() else { fail ArgError { message: "$key must be an array of strings" } }
+            items.push(text)
+        }
+    }
+    items
+}
+
 /// Encodes a JSON-RPC 2.0 success response, preserving the raw JSON `id` token.
 fn rpc_ok_json(id_json: str, result_json: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$result_json}"
