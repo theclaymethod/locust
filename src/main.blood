@@ -4,18 +4,21 @@ const HELP: str = r#"usage: locust <command> [args] [--dir DIR] [--board ID] [--
 
 Commands:
   init    [--board ID] [--title TEXT] [--base SHA]
-  sync    <handle> [--model M] [--role R] [--peek] [--include-superseded]
+  sync    <handle> [--model M] [--role R] [--branch NAME] [--commit SHA]
+          [--peek] [--include-superseded]
   post    <channel> <message> --from <handle> [--kind post|finding|review|blocker|claim|decision]
           [--thread ID] [--reply-to SEQ] [--supersedes SEQ]
   dm      <to> <message> --from <handle> [--kind dm|review|blocker]
           [--thread ID] [--reply-to SEQ] [--supersedes SEQ]
   claim   <path...> --from <handle> [--release] [--note TEXT]
   ack     <seq> --from <handle> [--resolution accepted|fixed|withdrawn|wontfix] [--commit SHA] [--note TEXT]
-  ready   <handle> --seen-seq SEQ [--commit SHA] [--summary TEXT]
+  ready   <handle> --seen-seq SEQ [--branch NAME] [--commit SHA] [--summary TEXT]
   status  [--board ID]
-  join    <handle> [--model M] [--role R]
+  join    <handle> [--model M] [--role R] [--branch NAME] [--commit SHA]
   read    <channel> [--since SEQ] [--thread ID]
   inbox   <handle> [--peek]
+  export-trace [--board ID] [--peer HANDLE] [--out PATH]
+          Write a peer's protocol trace as NDJSON for bloodpact conform
   mcp     [--dir DIR] [--board ID]
 
 Exit codes:
@@ -65,6 +68,7 @@ fn takes_value(flag_name: str) -> bool {
         || flag_name == "--thread" || flag_name == "--kind" || flag_name == "--since"
         || flag_name == "--base" || flag_name == "--note" || flag_name == "--resolution"
         || flag_name == "--commit" || flag_name == "--summary" || flag_name == "--seen-seq"
+        || flag_name == "--branch" || flag_name == "--peer" || flag_name == "--out"
         || flag_name == "--supersedes" || flag_name == "--reply-to"
 }
 
@@ -179,19 +183,26 @@ fn claim_line(claim: Claim) -> str {
     "${claim.path} <${claim.handle}>$note"
 }
 
-fn commit_tag(commit: Option<str>) -> str {
-    if commit is .Some(sha) { " commit=$sha" } else { "" }
+fn revision_tags(branch: Option<str>, commit: Option<str>) -> str {
+    let tags = ""
+    if branch is .Some(name) { tags.push(" branch=$name") }
+    if commit is .Some(sha) { tags.push(" commit=$sha") }
+    tags
 }
 
 fn cmd_sync(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_mode: bool) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, ArgError } {
-    let handle = handle_operand(pos, "locust sync <handle> [--model M] [--role R] [--peek] [--include-superseded]")?
+    let handle = handle_operand(pos, "locust sync <handle> [--model M] [--role R] [--branch NAME] [--commit SHA] [--peek] [--include-superseded]")?
     let res = store_sync(
         root_dir,
         board_id,
         handle,
-        opt_value(args, "--model"),
-        opt_value(args, "--role"),
+        AgentPatch {
+            model: opt_value(args, "--model"),
+            role: opt_value(args, "--role"),
+            branch: opt_value(args, "--branch"),
+            commit: opt_value(args, "--commit"),
+        },
         has_flag(args, "--peek"),
         has_flag(args, "--include-superseded"),
     )?
@@ -210,7 +221,7 @@ fn cmd_sync(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_mo
     out.push(conflict_lines(res.claim_conflicts))
     out.push("Peers (${res.peers.len()}):\n")
     for p in res.peers {
-        out.push("  - ${p.handle} [${p.role}] status=${p.status} cursor=${p.last_seq}${commit_tag(p.commit)}\n")
+        out.push("  - ${p.handle} [${p.role}] status=${p.status} cursor=${p.last_seq}${revision_tags(p.branch, p.commit)}\n")
     }
     std.sys.Stdio.write_out(out)?
     0
@@ -255,18 +266,22 @@ fn cmd_ack(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_mod
 
 fn cmd_ready(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_mode: bool) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, ArgError } {
-    let handle = handle_operand(pos, "locust ready <handle> --seen-seq SEQ [--commit SHA] [--summary TEXT]")?
+    let handle = handle_operand(pos, "locust ready <handle> --seen-seq SEQ [--branch NAME] [--commit SHA] [--summary TEXT]")?
     let .Some(seen_seq) = opt_seq(args, "--seen-seq")? else {
         fail ArgError { message: "ready: --seen-seq SEQ is required" }
     }
-    let res = store_ready(root_dir, board_id, handle, seen_seq, opt_value(args, "--commit"), opt_value(args, "--summary"))?
+    let res = store_ready(root_dir, board_id, handle, seen_seq, AgentPatch {
+        branch: opt_value(args, "--branch"),
+        commit: opt_value(args, "--commit"),
+        summary: opt_value(args, "--summary"),
+    })?
     let exit_code: u8 = if res.ok { 0 } else { 3 }
     if json_mode {
         std.sys.Stdio.write_out("${pretty_json(std.json.encode(res))}\n")?
         return exit_code
     }
     let out = if res.ok {
-        "$handle is ready (seen_seq=$seen_seq, last_seq=${res.last_seq}, converged=${res.converged})\n"
+        "$handle is ready (seen_seq=$seen_seq, last_seq=${res.last_seq}, converged=${res.converged})${revision_tags(res.branch, res.commit)}\n"
     } else {
         "CONFLICT: $handle is not ready (seen_seq=$seen_seq, last_seq=${res.last_seq})\n"
     }
@@ -277,6 +292,27 @@ fn cmd_ready(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_m
     exit_code
 }
 
+fn cmd_export_trace(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ArgError } {
+    if !pos.is_empty() { fail ArgError { message: "usage: locust export-trace [--board ID] [--peer HANDLE] [--out PATH]" } }
+    let peer = opt_value(args, "--peer")
+    if peer.is_none() && has_flag(args, "--peer") { fail ArgError { message: "--peer needs a value" } }
+    if peer is .Some(handle) && !is_valid_id(handle) { fail ArgError { message: "invalid handle '$handle'" } }
+    let out = opt_value(args, "--out")
+    if (out ?? "").is_empty() && (out.is_some() || has_flag(args, "--out")) {
+        fail ArgError { message: "--out needs a value" }
+    }
+    let res = store_export_trace(root_dir, board_id, peer)?
+    let .Some(path) = out else {
+        std.sys.Stdio.write_out(res.ndjson)?
+        return 0
+    }
+    std.sys.Fs.write_atomic(path, res.ndjson)?
+    let ending = if res.unmapped > 0 { "; ${res.unmapped} events have no step in the model" } else { "" }
+    std.sys.Stdio.write_out("Exported ${res.steps} steps for ${res.peer} to $path$ending\n")?
+    0
+}
+
 fn dispatch(args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed, ArgError, UnknownSeq } {
     let cmd = args[0].clone()
@@ -285,7 +321,7 @@ fn dispatch(args: Vec<str>) -> u8
         return 0
     }
     if cmd == "--version" || cmd == "-V" {
-        std.sys.Stdio.write_out("locust 0.2.0\n")?
+        std.sys.Stdio.write_out("locust 0.3.0\n")?
         return 0
     }
 
@@ -306,6 +342,7 @@ fn dispatch(args: Vec<str>) -> u8
     if cmd == "claim" { return cmd_claim(args, pos, root_dir, board_id, json_mode)? }
     if cmd == "ack" { return cmd_ack(args, pos, root_dir, board_id, json_mode)? }
     if cmd == "ready" { return cmd_ready(args, pos, root_dir, board_id, json_mode)? }
+    if cmd == "export-trace" { return cmd_export_trace(args, pos, root_dir, board_id)? }
 
     if cmd == "init" {
         let title = opt_value(args, "--title")
@@ -321,7 +358,7 @@ fn dispatch(args: Vec<str>) -> u8
 
     if cmd == "join" {
         if pos.is_empty() {
-            std.sys.Stdio.eprintln("usage: locust join <handle> [--board ID] [--model M] [--role R]")
+            std.sys.Stdio.eprintln("usage: locust join <handle> [--board ID] [--model M] [--role R] [--branch NAME] [--commit SHA]")
             return 2
         }
         let handle = pos[0].clone()
@@ -329,13 +366,16 @@ fn dispatch(args: Vec<str>) -> u8
             std.sys.Stdio.eprintln("locust: invalid handle '$handle'")
             return 2
         }
-        let model = opt_value(args, "--model") ?? "unknown"
-        let role = opt_value(args, "--role") ?? "peer"
-        let agent = store_join(root_dir, board_id, handle, model, role)?
+        let agent = store_join(root_dir, board_id, handle, AgentPatch {
+            model: .Some(opt_value(args, "--model") ?? "unknown"),
+            role: .Some(opt_value(args, "--role") ?? "peer"),
+            branch: opt_value(args, "--branch"),
+            commit: opt_value(args, "--commit"),
+        })?
         if json_mode {
             std.sys.Stdio.write_out("${pretty_json(std.json.encode(agent))}\n")?
         } else {
-            std.sys.Stdio.write_out("Joined '${agent.handle}' (model=${agent.model}, role=${agent.role}) on board '$board_id'\n")?
+            std.sys.Stdio.write_out("Joined '${agent.handle}' (model=${agent.model}, role=${agent.role}) on board '$board_id'${revision_tags(agent.branch, agent.commit)}\n")?
         }
         return 0
     }
@@ -466,7 +506,7 @@ fn dispatch(args: Vec<str>) -> u8
             out.push("Messages: ${st.message_count} (posts=${st.post_count}, dms=${st.dm_count}, last_seq=${st.last_seq})\n")
             out.push("Roster (${st.agents.len()}):\n")
             for a in st.agents {
-                out.push("  - ${a.handle} [${a.role} / ${a.model}] status=${a.status} cursor=${a.last_seq} unread=${a.unread_count} action_required=${a.unread_action_required} open_reviews=${a.open_review_count}${commit_tag(a.commit)}\n")
+                out.push("  - ${a.handle} [${a.role} / ${a.model}] status=${a.status} cursor=${a.last_seq} unread=${a.unread_count} action_required=${a.unread_action_required} open_reviews=${a.open_review_count}${revision_tags(a.branch, a.commit)}\n")
                 if a.summary is .Some(text) { out.push("      $text\n") }
             }
             if !st.claims.is_empty() {

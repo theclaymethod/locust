@@ -21,6 +21,7 @@ struct Agent {
     last_seen: str,
     commit: Option<str> = .None,
     summary: Option<str> = .None,
+    branch: Option<str> = .None,
 }
 
 /// `superseded_by` and `resolved_by_seq` are views derived by `annotate_messages`;
@@ -112,6 +113,7 @@ struct ReadyResult {
     handle: str,
     seen_seq: u64,
     last_seq: u64,
+    branch: Option<str> = .None,
     commit: Option<str>,
     summary: Option<str>,
     converged: bool,
@@ -126,6 +128,7 @@ struct Peer {
     role: str,
     status: str,
     last_seq: u64,
+    branch: Option<str> = .None,
     commit: Option<str>,
 }
 
@@ -185,6 +188,7 @@ struct AgentStatus {
     last_seen: str,
     last_seq: u64,
     unread_count: u64,
+    branch: Option<str> = .None,
     commit: Option<str>,
     summary: Option<str>,
     unread_action_required: u64,
@@ -371,13 +375,19 @@ fn review_targets(msg: Message, handle: str, all_msgs: Vec<Message>) -> bool {
     responds_to(msg, handle, all_msgs)
 }
 
+fn is_decision(msg: Message) -> bool {
+    msg.kind == "decision" || normalize_channel(msg.channel) == "decisions"
+}
+
 /// True when `handle` must read `msg` before it can leave the board. A DM between two other
-/// peers never qualifies, even if it mentions `handle`, because its body is private.
+/// peers never qualifies, even if it mentions `handle`, because its body is private. A review
+/// that names nobody stops qualifying once anyone resolves or supersedes it.
+/// Expects messages already passed through `annotate_messages`.
 fn is_action_required_for(msg: Message, handle: str, all_msgs: Vec<Message>) -> bool {
     if msg.from == handle || msg.kind == "ack" { return false }
     if msg.dm_to is .Some(target) { return target == handle }
-    if msg.mentions.contains(handle) || msg.kind == "decision" { return true }
-    review_targets(msg, handle, all_msgs) || responds_to(msg, handle, all_msgs)
+    if msg.mentions.contains(handle) || is_decision(msg) { return true }
+    (is_open_review(msg) && review_targets(msg, handle, all_msgs)) || responds_to(msg, handle, all_msgs)
 }
 
 fn is_open_review(msg: Message) -> bool {
@@ -449,13 +459,18 @@ fn max_seq(msgs: Vec<Message>) -> u64 {
     last
 }
 
+fn is_coordinator(role: str) -> bool {
+    std.text.ascii_lower_str(role.trim()) == "coordinator"
+}
+
 /// True when every non-coordinator peer is ready with nothing unread that needs it, and no
-/// review or claim conflict is open.
+/// review or claim conflict is open. A coordinator blocks only while a review is open against it.
 fn is_converged(roster: Vec<AgentStatus>, open_reviews: Vec<Message>, conflicts: Vec<ClaimConflict>) -> bool {
     if !open_reviews.is_empty() || !conflicts.is_empty() { return false }
     let peers: u64 = 0
     for a in roster {
-        if std.text.ascii_lower_str(a.role) == "coordinator" { continue }
+        if a.open_review_count > 0 { return false }
+        if is_coordinator(a.role) { continue }
         if a.status != "ready" || a.unread_action_required > 0 { return false }
         peers += 1
     }
@@ -494,6 +509,7 @@ fn build_status(board: Board, agents: Vec<Agent>, cursors: Vec<Cursor>, all: Vec
             last_seen: a.last_seen.clone(),
             last_seq: cursor,
             unread_count,
+            branch: a.branch.clone(),
             commit: a.commit.clone(),
             summary: a.summary.clone(),
             unread_action_required,

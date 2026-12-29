@@ -1,0 +1,289 @@
+namespace locust
+
+// Protocol journal and its projection onto Bloodpact's `locust_model.blood`, which follows one
+// peer, one decision, one review and one ready barrier. Pure logic; the store does the I/O.
+
+/// One line of `trace.jsonl`. Message bodies stay in `events.jsonl`.
+@derive(std.Json)
+struct TraceEvent {
+    event: str,
+    ts: str,
+    seq: Option<u64> = .None,
+    kind: Option<str> = .None,
+    from: Option<str> = .None,
+    dm_to: Option<str> = .None,
+    channel: Option<str> = .None,
+    mentions: Vec<str> = [],
+    reply_to: Option<u64> = .None,
+    supersedes: Option<u64> = .None,
+    target_seq: Option<u64> = .None,
+    handle: Option<str> = .None,
+    cursor_after: Option<u64> = .None,
+    seen_seq: Option<u64> = .None,
+    ok: Option<bool> = .None,
+}
+
+fn message_event(msg: Message) -> TraceEvent {
+    if msg.kind == "ack" {
+        return TraceEvent {
+            event: "ack",
+            ts: msg.ts.clone(),
+            seq: .Some(msg.seq),
+            from: .Some(msg.from.clone()),
+            target_seq: msg.reply_to,
+        }
+    }
+    TraceEvent {
+        event: "send",
+        ts: msg.ts.clone(),
+        seq: .Some(msg.seq),
+        kind: .Some(msg.kind.clone()),
+        from: .Some(msg.from.clone()),
+        dm_to: msg.dm_to.clone(),
+        channel: .Some(msg.channel.clone()),
+        mentions: msg.mentions.clone(),
+        reply_to: msg.reply_to,
+        supersedes: msg.supersedes,
+    }
+}
+
+fn sync_event(handle: str, cursor_after: u64, ts: str) -> TraceEvent {
+    TraceEvent { event: "sync", ts: ts.clone(), handle: .Some(handle.clone()), cursor_after: .Some(cursor_after) }
+}
+
+fn ready_event(handle: str, seen_seq: u64, ok: bool, ts: str) -> TraceEvent {
+    TraceEvent { event: "ready", ts: ts.clone(), handle: .Some(handle.clone()), seen_seq: .Some(seen_seq), ok: .Some(ok) }
+}
+
+fn default_trace_peer(agents: Vec<Agent>) -> str {
+    for a in agents {
+        if !is_coordinator(a.role) { return a.handle.clone() }
+    }
+    "peer1"
+}
+
+/// Rebuilds a journal for a board that has none. Each cursor becomes one sync. A ready agent
+/// left before the first later message that needs it, or at the end if there is none.
+/// Expects messages already passed through `annotate_messages`.
+fn reconstruct_trace(all: Vec<Message>, agents: Vec<Agent>, cursors: Vec<Cursor>) -> Vec<TraceEvent> {
+    let last_seq = max_seq(all)
+    let ready_before = Map.new<str, u64>()
+    for a in agents {
+        if a.status != "ready" { continue }
+        let cursor = cursor_for(cursors, a.handle)
+        let slot = last_seq + 1
+        for msg in all {
+            if msg.seq > cursor && msg.seq < slot && is_action_required_for(msg, a.handle, all) { slot = msg.seq }
+        }
+        ready_before.insert(a.handle.clone(), slot)
+    }
+
+    let events = Vec.new<TraceEvent>()
+    for msg in all {
+        push_departures(mut events, agents, cursors, ready_before, msg.seq)
+        events.push(message_event(msg))
+        for c in cursors {
+            if c.last_seq == msg.seq { events.push(sync_event(c.agent, c.last_seq, msg.ts)) }
+        }
+    }
+    push_departures(mut events, agents, cursors, ready_before, last_seq + 1)
+    events
+}
+
+fn push_departures(
+    mut events: Vec<TraceEvent>,
+    agents: Vec<Agent>,
+    cursors: Vec<Cursor>,
+    ready_before: Map<str, u64>,
+    seq: u64,
+) {
+    for a in agents {
+        if ready_before.lookup(a.handle) == .Some(seq) {
+            events.push(ready_event(a.handle, cursor_for(cursors, a.handle), true, a.last_seen))
+        }
+    }
+}
+
+/// Inserts messages the journal lacks, such as those a v0.2 process wrote to the same board,
+/// ahead of the first event that shows they were already there.
+fn merge_unjournaled(journal: Vec<TraceEvent>, all: Vec<Message>) -> Vec<TraceEvent> {
+    let journaled = Set.new<u64>()
+    for event in journal {
+        if event.seq is .Some(seq) { let _ = journaled.insert(seq) }
+    }
+    let missing = Vec.new<TraceEvent>()
+    for msg in all {
+        if !journaled.contains(msg.seq) { missing.push(message_event(msg)) }
+    }
+    let merged = Vec.new<TraceEvent>()
+    let next: u64 = 0
+    for event in journal {
+        let head = event.seq ?? event.cursor_after ?? event.seen_seq ?? 0
+        while next < missing.len() && (missing[next].seq ?? 0) <= head {
+            merged.push(missing[next].clone())
+            next += 1
+        }
+        merged.push(event.clone())
+    }
+    while next < missing.len() {
+        merged.push(missing[next].clone())
+        next += 1
+    }
+    merged
+}
+
+/// Mirrors `State` in `locust_model.blood`, field for field.
+@derive(std.Json)
+struct ModelState {
+    peer: str = "Active",
+    review: str = "Absent",
+    last_seq: u64 = 0,
+    seen_seq: u64 = 0,
+    required_seq: u64 = 0,
+    decision_seq: u64 = 0,
+    review_seq: u64 = 0,
+    withdrawn_by: u64 = 0,
+    reversed_by: u64 = 0,
+    resolved_by_seq: u64 = 0,
+}
+
+@derive(std.Json)
+struct TraceStep {
+    step: u64,
+    action: str,
+    state: ModelState,
+}
+
+/// `unmapped` counts this peer's calls and board messages that the model has no step for.
+struct TraceExport {
+    peer: str,
+    ndjson: str,
+    steps: u64,
+    unmapped: u64,
+}
+
+/// The model numbers its own events 1, 2, 3 with no gaps, so `state` holds model numbers and
+/// the `board_*` fields hold the matching board seqs.
+struct Projection {
+    state: ModelState = ModelState {},
+    board_review: u64 = 0,
+    board_withdrawal: u64 = 0,
+    board_reversal: u64 = 0,
+    board_required: u64 = 0,
+    out_of_model: bool = false,
+    steps: u64 = 0,
+    ndjson: str = "{\"schema_version\":1}\n",
+}
+
+fn push_step(mut p: Projection, action: str) {
+    p.steps += 1
+    let step = TraceStep { step: p.steps, action: action.clone(), state: p.state.clone() }
+    p.ndjson.push("${std.json.encode(step)}\n")
+}
+
+/// Advances the board head. A peer knows its own messages, so only messages from others move
+/// `board_required`, the seq the peer must have seen before `ready`.
+fn require_message(mut p: Projection, msg: Message, peer: str) -> u64 {
+    p.state.last_seq += 1
+    p.state.required_seq = p.state.last_seq
+    if msg.from != peer { p.board_required = msg.seq }
+    p.state.last_seq
+}
+
+/// Returns false when the model has no action for `msg`.
+fn project_message(mut p: Projection, msg: Message, all: Vec<Message>, peer: str) -> bool {
+    let review = p.state.review.clone()
+    if msg.kind == "ack" {
+        let resolves_review = review == "Open" && msg.reply_to == .Some(p.board_review)
+        let resolves_reversal = review == "Reopened" && msg.reply_to == .Some(p.board_reversal)
+        if !resolves_review && !resolves_reversal { return false }
+        p.state.last_seq += 1
+        p.state.resolved_by_seq = p.state.last_seq
+        p.state.review = if resolves_review { "Acked" } else { "Resolved" }
+        push_step(mut p, "ack")
+        return true
+    }
+    if review == "Open" && msg.supersedes == .Some(p.board_review) {
+        p.state.withdrawn_by = require_message(mut p, msg, peer)
+        p.board_withdrawal = msg.seq
+        p.state.review = "Withdrawn"
+        push_step(mut p, "withdraw")
+        return true
+    }
+    // Superseding the reversal closes it, which is one replacement more than the model has.
+    if review == "Reopened" && msg.supersedes == .Some(p.board_reversal) {
+        p.out_of_model = true
+        return false
+    }
+    if review_targets(msg, peer, all) {
+        if review == "Withdrawn" && msg.supersedes == .Some(p.board_withdrawal) {
+            p.state.reversed_by = require_message(mut p, msg, peer)
+            p.board_reversal = msg.seq
+            p.state.review = "Reopened"
+            push_step(mut p, "reverse")
+            return true
+        }
+        if review == "Absent" {
+            p.state.review_seq = require_message(mut p, msg, peer)
+            p.board_review = msg.seq
+            p.state.review = "Open"
+            push_step(mut p, "review")
+            return true
+        }
+    }
+    let private_to_others = if msg.dm_to is .Some(target) { target != peer } else { false }
+    if is_decision(msg) && msg.from != peer && !private_to_others && p.state.decision_seq == 0 {
+        p.state.decision_seq = require_message(mut p, msg, peer)
+        push_step(mut p, "decision")
+        return true
+    }
+    false
+}
+
+/// An accepted `ready` is always exported as the model's `ready`, so a wrong acceptance fails
+/// conformance. A refusal over a message the model leaves out, such as a DM, is a `stutter`.
+fn project_ready(mut p: Projection, seen_seq: u64, ok: bool) {
+    let review_open = p.state.review == "Open" || p.state.review == "Reopened"
+    if !ok {
+        let model_refuses = review_open || p.state.seen_seq < p.state.required_seq
+        push_step(mut p, if model_refuses { "ready" } else { "stutter" })
+        return
+    }
+    // `--seen-seq` can vouch for messages read with `read`, `status` or `sync --peek`, which
+    // leave no sync in the journal.
+    if p.state.seen_seq < p.state.required_seq && seen_seq >= p.board_required {
+        p.state.seen_seq = p.state.last_seq
+        push_step(mut p, "sync")
+    }
+    p.state.peer = "Ready"
+    push_step(mut p, "ready")
+}
+
+/// Stops at the first accepted `ready`, where the model ends, or where the board leaves the model.
+fn project_trace(events: Vec<TraceEvent>, all: Vec<Message>, peer: str) -> TraceExport {
+    let by_seq = Map.new<u64, u64>()
+    for i in 0..all.len() { by_seq.insert(all[i].seq, i) }
+    let p = Projection {}
+    push_step(mut p, "init")
+    let unmapped: u64 = 0
+    for event in events {
+        let mapped = false
+        if event.seq is .Some(seq) {
+            let .Some(i) = by_seq.lookup(seq) else { continue }
+            if p.state.peer != "Ready" && !p.out_of_model { mapped = project_message(mut p, all[i], all, peer) }
+        } else {
+            if event.handle != .Some(peer.clone()) { continue }
+            if p.state.peer != "Ready" && !p.out_of_model {
+                if event.event == "sync" {
+                    p.state.seen_seq = p.state.last_seq
+                    push_step(mut p, "sync")
+                } else {
+                    project_ready(mut p, event.seen_seq ?? 0, event.ok ?? false)
+                }
+                mapped = true
+            }
+        }
+        if !mapped { unmapped += 1 }
+    }
+    TraceExport { peer: peer.clone(), ndjson: p.ndjson.clone(), steps: p.steps, unmapped }
+}

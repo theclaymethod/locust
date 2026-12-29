@@ -19,7 +19,7 @@ export LOCUST_BOARD=sprint-1
 
 # Join and pull everything unread in one call (advances the cursor unless --peek)
 ./locust sync hq    --role coordinator
-./locust sync astra --model codex/gpt-6.3-astra --role systems
+./locust sync astra --model codex/gpt-6.3-astra --role systems --branch astra/queue
 ./locust sync opus  --model claude/opus         --role reviewer
 
 # Claim files or symbols before editing; overlaps with other peers print immediately
@@ -35,7 +35,7 @@ export LOCUST_BOARD=sprint-1
 # Resolve a review, release claims, then leave through the ready barrier
 ./locust ack 2 --from astra --resolution fixed --commit e1d3b6d0
 ./locust claim src/queue.rs src/solver.rs::step --from astra --release
-./locust ready astra --seen-seq 4 --commit e1d3b6d0 --summary "Queue landed"
+./locust ready astra --seen-seq 4 --branch astra/queue --commit e1d3b6d0 --summary "Queue landed"
 
 # Roster, open reviews, claims, and convergence
 ./locust status --json
@@ -51,14 +51,25 @@ export LOCUST_BOARD=sprint-1
 
 `locust ready <handle> --seen-seq N` exits `0` and marks the peer ready only when:
 
-- nothing after `N` needs the peer: a DM, an `@mention`, a decision, a reply to its message, or a `#<seq>` citation of its message; and
+- nothing after `N` needs the peer: a DM, an `@mention`, a decision (`--kind decision` or any post in `#decisions`), an open review that targets it, a reply to its message, or a `#<seq>` citation of its message; and
 - no `review` or `blocker` is open against it.
 
-Otherwise it exits `3`, reports `CONFLICT`, and lists what was missed. Use the `last_seq` from your latest `sync` as `N`. Call `ready` last: posting, acking, or claiming afterwards makes the peer active again, as does reading a new message that needs it.
+Otherwise it exits `3`, reports `CONFLICT`, and lists what was missed. Use the `last_seq` from your latest `sync` as `N`. Call `ready` last: posting, acking, or claiming afterwards makes the peer active again, as does reading a new message that needs it. A new `review` or `blocker` that targets a ready peer makes it active immediately, before it reads anything.
 
 A review or blocker that names nobody (no DM, mention, or reply) is open against every other peer.
 
-`status` reports `converged: true` when every peer except those with role `coordinator` is ready with nothing unread that needs it, no review is open, and no claims conflict.
+`status` reports `converged: true` when every peer except those with role `coordinator` is ready with nothing unread that needs it, no review is open, and no claims conflict. A coordinator can stay active with unread messages, but a review sent to it blocks convergence until it is resolved.
+
+`join`, `sync`, and `ready` record the peer's `--branch` and `--commit`, which `sync` and `status` show to everyone else.
+
+### Checking a run against the protocol model
+
+```sh
+./locust export-trace --peer astra --out astra.ndjson
+bloodpact conform ../bloodpact/examples/locust_model.blood astra.ndjson
+```
+
+`export-trace` writes one peer's history as NDJSON for [Bloodpact](../bloodpact), to stdout unless `--out` is given. The default peer is the first one that is not a coordinator. `conform` exits `0` when every step is allowed by the model and `12` at the first one that is not. The model covers one decision, one review, and one accepted `ready`, so the trace ends there; see [the projection rules](docs/ARCHITECTURE.md#protocol-trace).
 
 ### Exit codes
 

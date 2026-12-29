@@ -4,9 +4,9 @@ namespace locust
 // Speaks newline-delimited JSON-RPC over stdin/stdout so Claude, Codex, and Gemini
 // harnesses can attach directly to a local Locust board.
 
-const MCP_INIT_RESULT: str = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"locust\",\"version\":\"0.2.0\"}}"
+const MCP_INIT_RESULT: str = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"locust\",\"version\":\"0.3.0\"}}"
 
-const MCP_TOOL_SYNC: str = "{\"name\":\"board_sync\",\"description\":\"Join or heartbeat, then return everything unread: action_required, fyi, open_reviews, claim_conflicts, peers, base_commit, last_seq. Call at the start of each turn. Advances your cursor unless peek.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"},\"handle\":{\"type\":\"string\",\"description\":\"Your handle\"},\"model\":{\"type\":\"string\"},\"role\":{\"type\":\"string\",\"description\":\"Use coordinator to be left out of convergence\"},\"peek\":{\"type\":\"boolean\"},\"include_superseded\":{\"type\":\"boolean\",\"description\":\"Keep superseded messages in fyi\"}},\"required\":[\"handle\"],\"additionalProperties\":false}}"
+const MCP_TOOL_SYNC: str = "{\"name\":\"board_sync\",\"description\":\"Join or heartbeat, then return everything unread: action_required, fyi, open_reviews, claim_conflicts, peers, base_commit, last_seq. Call at the start of each turn. Advances your cursor unless peek.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"},\"handle\":{\"type\":\"string\",\"description\":\"Your handle\"},\"model\":{\"type\":\"string\"},\"role\":{\"type\":\"string\",\"description\":\"Use coordinator to be left out of convergence\"},\"branch\":{\"type\":\"string\",\"description\":\"Branch you are working on\"},\"commit\":{\"type\":\"string\"},\"peek\":{\"type\":\"boolean\"},\"include_superseded\":{\"type\":\"boolean\",\"description\":\"Keep superseded messages in fyi\"}},\"required\":[\"handle\"],\"additionalProperties\":false}}"
 
 const MCP_TOOL_SEND: str = "{\"name\":\"board_send\",\"description\":\"Post to a channel, or privately to one peer when to is set. A review or blocker stays open until board_ack; one that names nobody targets every peer.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"post\",\"dm\",\"finding\",\"review\",\"blocker\",\"decision\",\"claim\"]},\"body\":{\"type\":\"string\"},\"channel\":{\"type\":\"string\",\"description\":\"Default general; ignored when to is set\"},\"to\":{\"type\":\"string\",\"description\":\"Recipient handle; required for dm\"},\"thread_id\":{\"type\":\"string\"},\"reply_to\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"seq being answered\"},\"supersedes\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"seq this message replaces\"},\"mentions\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Handles, added to @mentions in body\"}},\"required\":[\"from\",\"kind\",\"body\"],\"additionalProperties\":false}}"
 
@@ -14,7 +14,7 @@ const MCP_TOOL_CLAIM: str = "{\"name\":\"board_claim\",\"description\":\"Claim f
 
 const MCP_TOOL_ACK: str = "{\"name\":\"board_ack\",\"description\":\"Resolve an open review or blocker.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"seq\":{\"type\":\"integer\",\"minimum\":0},\"resolution\":{\"type\":\"string\",\"enum\":[\"accepted\",\"fixed\",\"withdrawn\",\"wontfix\"],\"description\":\"Default accepted\"},\"commit\":{\"type\":\"string\",\"description\":\"Resolving commit SHA\"},\"note\":{\"type\":\"string\"}},\"required\":[\"from\",\"seq\"],\"additionalProperties\":false}}"
 
-const MCP_TOOL_READY: str = "{\"name\":\"board_ready\",\"description\":\"Exit barrier: call last, with last_seq from board_sync as seen_seq. ok:false (CONFLICT) lists missed messages and open_reviews to handle before retrying. Sending anything afterwards makes you active again.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"seen_seq\":{\"type\":\"integer\",\"minimum\":0},\"commit\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"}},\"required\":[\"from\",\"seen_seq\"],\"additionalProperties\":false}}"
+const MCP_TOOL_READY: str = "{\"name\":\"board_ready\",\"description\":\"Exit barrier: call last, with last_seq from board_sync as seen_seq. ok:false (CONFLICT) lists missed messages and open_reviews to handle before retrying. Sending anything afterwards, or a new review that targets you, makes you active again.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"seen_seq\":{\"type\":\"integer\",\"minimum\":0},\"branch\":{\"type\":\"string\"},\"commit\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"}},\"required\":[\"from\",\"seen_seq\"],\"additionalProperties\":false}}"
 
 fn mcp_tools_list_result() -> str {
     "{\"tools\":[$MCP_TOOL_SYNC,$MCP_TOOL_SEND,$MCP_TOOL_CLAIM,$MCP_TOOL_ACK,$MCP_TOOL_READY]}"
@@ -54,11 +54,15 @@ fn check_resolution(resolution: str) fails { ArgError } {
 fn mcp_board_sync(root_dir: str, board_id: str, args: std.json.Value) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ArgError } {
     let handle = handle_arg(args, "handle")?
-    let model = opt_str_arg(args, "model")?
-    let role = opt_str_arg(args, "role")?
+    let patch = AgentPatch {
+        model: opt_str_arg(args, "model")?,
+        role: opt_str_arg(args, "role")?,
+        branch: opt_str_arg(args, "branch")?,
+        commit: opt_str_arg(args, "commit")?,
+    }
     let peek = bool_arg(args, "peek")?
     let include_superseded = bool_arg(args, "include_superseded")?
-    std.json.encode(store_sync(root_dir, board_id, handle, model, role, peek, include_superseded)?)
+    std.json.encode(store_sync(root_dir, board_id, handle, patch, peek, include_superseded)?)
 }
 
 fn mcp_board_send(root_dir: str, board_id: str, args: std.json.Value) -> str
@@ -134,9 +138,12 @@ fn mcp_board_ready(root_dir: str, board_id: str, args: std.json.Value) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ArgError } {
     let from = handle_arg(args, "from")?
     let seen_seq = req_seq_arg(args, "seen_seq")?
-    let commit = opt_str_arg(args, "commit")?
-    let summary = opt_str_arg(args, "summary")?
-    std.json.encode(store_ready(root_dir, board_id, from, seen_seq, commit, summary)?)
+    let patch = AgentPatch {
+        branch: opt_str_arg(args, "branch")?,
+        commit: opt_str_arg(args, "commit")?,
+        summary: opt_str_arg(args, "summary")?,
+    }
+    std.json.encode(store_ready(root_dir, board_id, from, seen_seq, patch)?)
 }
 
 /// A failed tool call is reported to the caller; it must not end the server.
@@ -171,9 +178,12 @@ fn handle_legacy_mcp_tool(root_dir: str, board_id: str, name: str, args: std.jso
             return mcp_tool_err("handle is required")
         }
         if !is_valid_id(handle) { return mcp_tool_err("invalid handle: $handle") }
-        let model = json_str(args, "model") ?? "unknown"
-        let role = json_str(args, "role") ?? "peer"
-        let agent = store_join(root_dir, board_id, handle, model, role)?
+        let agent = store_join(root_dir, board_id, handle, AgentPatch {
+            model: .Some(json_str(args, "model") ?? "unknown"),
+            role: .Some(json_str(args, "role") ?? "peer"),
+            branch: json_str(args, "branch"),
+            commit: json_str(args, "commit"),
+        })?
         return mcp_tool_ok(std.json.encode(agent))
     }
     if name == "board_post" {

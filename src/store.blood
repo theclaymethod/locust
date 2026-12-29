@@ -7,6 +7,7 @@ namespace locust
 //   - `agents.json`  (Vec<Agent>)
 //   - `cursors.json` (Vec<Cursor>)
 //   - `claims.json`  (Vec<Claim>)
+//   - `trace.jsonl`  (append-only TraceEvent journal, read only by `export-trace`)
 //   - `.lock`        (OS exclusive lock guarding every read-modify-write)
 
 /// A `supersedes`, `reply_to`, or ack target that is not on the board.
@@ -39,6 +40,10 @@ fn cursors_path(root_dir: str, board_id: str) -> str {
 
 fn claims_path(root_dir: str, board_id: str) -> str {
     std.path.join(board_dir(root_dir, board_id), "claims.json")
+}
+
+fn trace_path(root_dir: str, board_id: str) -> str {
+    std.path.join(board_dir(root_dir, board_id), "trace.jsonl")
 }
 
 fn lock_path(root_dir: str, board_id: str) -> str {
@@ -172,6 +177,51 @@ fn read_claims_unlocked(root_dir: str, board_id: str) -> Vec<Claim>
     }
 }
 
+fn read_trace_unlocked(root_dir: str, board_id: str) -> Vec<TraceEvent>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let events = Vec.new<TraceEvent>()
+    for line in read_text_opt(trace_path(root_dir, board_id))?.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        try {
+            events.push(std.json.decode<TraceEvent>(trimmed)?)
+        } catch {
+            std.json.Bad { .. } => continue
+        }
+    }
+    events
+}
+
+/// Starts the journal. A board written before v0.3 is seeded with its reconstructed history, so
+/// call this before the first write of a transition.
+fn ensure_trace_unlocked(root_dir: str, board_id: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = trace_path(root_dir, board_id)
+    if std.sys.Fs.exists(path)? { return }
+    let seed = reconstruct_trace(
+        annotate_messages(read_messages_unlocked(root_dir, board_id)?),
+        read_agents_unlocked(root_dir, board_id)?,
+        read_cursors_unlocked(root_dir, board_id)?,
+    )
+    let out = ""
+    for event in seed { out.push("${std.json.encode(event)}\n") }
+    std.sys.Fs.write_atomic(path, out)?
+}
+
+fn append_trace_unlocked(root_dir: str, board_id: str, event: TraceEvent)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(trace_path(root_dir, board_id)),
+        std.sys.OpenHow.ReadWriteCreate,
+        384
+    )?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let torn = size > 0 && std.sys.Fs.read_exact_at(fd, size - 1, 1)?[0] != '\n'
+    let encoded = std.json.encode(event)
+    let _ = std.sys.Fs.write_at(fd, size, if torn { "\n$encoded\n" } else { "$encoded\n" })?
+}
+
 /// Fields left `.None` keep the agent's current value.
 struct AgentPatch {
     model: Option<str> = .None,
@@ -179,6 +229,7 @@ struct AgentPatch {
     status: Option<str> = .None,
     commit: Option<str> = .None,
     summary: Option<str> = .None,
+    branch: Option<str> = .None,
 }
 
 fn patched_agent(agent: Agent, patch: AgentPatch, ts: str) -> Agent {
@@ -190,6 +241,7 @@ fn patched_agent(agent: Agent, patch: AgentPatch, ts: str) -> Agent {
         last_seen: ts.clone(),
         commit: if patch.commit.is_some() { patch.commit.clone() } else { agent.commit.clone() },
         summary: if patch.summary.is_some() { patch.summary.clone() } else { agent.summary.clone() },
+        branch: if patch.branch.is_some() { patch.branch.clone() } else { agent.branch.clone() },
     }
 }
 
@@ -205,6 +257,22 @@ fn touch_agent_unlocked(root_dir: str, board_id: str, handle: str, patch: AgentP
             return
         }
     }
+}
+
+/// Returns `ready` agents that a new review or blocker targets to `active`, so the board stops
+/// reporting convergence before they next read it.
+fn reopen_targets_unlocked(root_dir: str, board_id: str, msg: Message)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
+    let agents = read_agents_unlocked(root_dir, board_id)?
+    let changed = false
+    for i in 0..agents.len() {
+        if agents[i].status == "ready" && review_targets(msg, agents[i].handle, all) {
+            agents[i].status = "active"
+            changed = true
+        }
+    }
+    if changed { write_agents_unlocked(root_dir, board_id, agents)? }
 }
 
 fn register_agent_unlocked(root_dir: str, board_id: str, handle: str, patch: AgentPatch) -> Agent
@@ -263,21 +331,21 @@ fn store_init(root_dir: str, board_id: str, title: Option<str>, base_commit: Opt
     ensure_board_unlocked(root_dir, board_id, title, base_commit)?
 }
 
-fn store_join(root_dir: str, board_id: str, handle: str, model: str, role: str) -> Agent
+fn store_join(root_dir: str, board_id: str, handle: str, patch: AgentPatch) -> Agent
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let lock_fd = open_board_lock(root_dir, board_id)?
     defer std.sys.Fs.close_quiet(move lock_fd)
     let _ = ensure_board_unlocked(root_dir, board_id, .None, .None)?
     register_agent_unlocked(root_dir, board_id, handle, AgentPatch {
-        model: .Some(model.clone()),
-        role: .Some(role.clone()),
         status: .Some("active"),
+        ..patch.clone()
     })?
 }
 
 fn append_unlocked(root_dir: str, board_id: str, draft: Draft) -> Message
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, UnknownSeq } {
     let _ = ensure_board_unlocked(root_dir, board_id, .None, .None)?
+    ensure_trace_unlocked(root_dir, board_id)?
 
     let path = events_path(root_dir, board_id)
     let fd: std.os.Fd = std.sys.Fs.open_mode_os(
@@ -332,10 +400,12 @@ fn append_unlocked(root_dir: str, board_id: str, draft: Draft) -> Message
     let encoded = std.json.encode(msg)
     let entry = if torn { "\n$encoded\n" } else { "$encoded\n" }
     let _ = std.sys.Fs.write_at(fd, size, entry)?
+    append_trace_unlocked(root_dir, board_id, message_event(msg))?
     touch_agent_unlocked(root_dir, board_id, draft.from, AgentPatch {
         status: .Some("active"),
         commit: draft.commit.clone(),
     })?
+    if is_review_kind(msg.kind) { reopen_targets_unlocked(root_dir, board_id, msg)? }
     msg
 }
 
@@ -461,6 +531,7 @@ fn store_inbox(
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let lock_fd = open_board_lock(root_dir, board_id)?
     defer std.sys.Fs.close_quiet(move lock_fd)
+    ensure_trace_unlocked(root_dir, board_id)?
     let cursor_before = cursor_for(read_cursors_unlocked(root_dir, board_id)?, handle)
     let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
     let unread = Vec.new<Message>()
@@ -475,6 +546,7 @@ fn store_inbox(
     if cursor_after > cursor_before {
         set_cursor_unlocked(root_dir, board_id, handle, cursor_after)?
     }
+    if !peek { append_trace_unlocked(root_dir, board_id, sync_event(handle, cursor_after, now_rfc3339()))? }
     touch_agent_unlocked(root_dir, board_id, handle, AgentPatch { status: status_after_reading(surfaced_action) })?
     InboxResult {
         board_id: board_id.clone(),
@@ -491,8 +563,7 @@ fn store_sync(
     root_dir: str,
     board_id: str,
     handle: str,
-    model: Option<str>,
-    role: Option<str>,
+    patch: AgentPatch,
     peek: bool,
     include_superseded: bool,
 ) -> SyncResult
@@ -500,6 +571,7 @@ fn store_sync(
     let lock_fd = open_board_lock(root_dir, board_id)?
     defer std.sys.Fs.close_quiet(move lock_fd)
     let board = ensure_board_unlocked(root_dir, board_id, .None, .None)?
+    ensure_trace_unlocked(root_dir, board_id)?
     let cursor_before = cursor_for(read_cursors_unlocked(root_dir, board_id)?, handle)
     let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
     let action_required = Vec.new<Message>()
@@ -520,10 +592,10 @@ fn store_sync(
     if cursor_after > cursor_before {
         set_cursor_unlocked(root_dir, board_id, handle, cursor_after)?
     }
+    if !peek { append_trace_unlocked(root_dir, board_id, sync_event(handle, cursor_after, now_rfc3339()))? }
     let _ = register_agent_unlocked(root_dir, board_id, handle, AgentPatch {
-        model: model.clone(),
-        role: role.clone(),
         status: status_after_reading(!action_required.is_empty()),
+        ..patch.clone()
     })?
 
     let own_conflicts = Vec.new<ClaimConflict>()
@@ -538,6 +610,7 @@ fn store_sync(
             role: a.role.clone(),
             status: a.status.clone(),
             last_seq: cursor_for(cursors, a.handle),
+            branch: a.branch.clone(),
             commit: a.commit.clone(),
         })
     }
@@ -582,13 +655,13 @@ fn store_ready(
     board_id: str,
     handle: str,
     seen_seq: u64,
-    commit: Option<str>,
-    summary: Option<str>,
+    patch: AgentPatch,
 ) -> ReadyResult
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let lock_fd = open_board_lock(root_dir, board_id)?
     defer std.sys.Fs.close_quiet(move lock_fd)
     let _ = ensure_board_unlocked(root_dir, board_id, .None, .None)?
+    ensure_trace_unlocked(root_dir, board_id)?
     let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
     let last_seq = max_seq(all)
     let missed = Vec.new<Message>()
@@ -603,12 +676,12 @@ fn store_ready(
     }
     let open_reviews = open_reviews_for(all, handle)
     let ok = missed.is_empty() && open_reviews.is_empty()
+    append_trace_unlocked(root_dir, board_id, ready_event(handle, seen_seq, ok, now_rfc3339()))?
     let converged = false
     if ok {
         let _ = register_agent_unlocked(root_dir, board_id, handle, AgentPatch {
             status: .Some("ready"),
-            commit: commit.clone(),
-            summary: summary.clone(),
+            ..patch.clone()
         })?
         // A seen_seq past the end of the board must not hide messages that do not exist yet.
         let seen = std.num.min(seen_seq, last_seq)
@@ -625,11 +698,29 @@ fn store_ready(
         handle: handle.clone(),
         seen_seq,
         last_seq,
-        commit: commit.clone(),
-        summary: summary.clone(),
+        branch: patch.branch.clone(),
+        commit: patch.commit.clone(),
+        summary: patch.summary.clone(),
         converged,
         missed,
         open_reviews,
         fyi,
     }
+}
+
+/// Replays the board through `locust_model.blood`. With no `peer`, picks the first agent that is
+/// not a coordinator.
+fn store_export_trace(root_dir: str, board_id: str, peer: Option<str>) -> TraceExport
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock_fd = open_board_lock(root_dir, board_id)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let agents = read_agents_unlocked(root_dir, board_id)?
+    let subject = peer.clone() ?? default_trace_peer(agents)
+    let all = annotate_messages(read_messages_unlocked(root_dir, board_id)?)
+    let events = if std.sys.Fs.exists(trace_path(root_dir, board_id))? {
+        merge_unjournaled(read_trace_unlocked(root_dir, board_id)?, all)
+    } else {
+        reconstruct_trace(all, agents, read_cursors_unlocked(root_dir, board_id)?)
+    }
+    project_trace(events, all, subject)
 }
