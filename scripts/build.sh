@@ -1,26 +1,20 @@
 #!/bin/sh
 set -eu
-cd "$(dirname "$0")/.."
 
-PINNED_BLOOD=""
-
-if [ -z "${BLOOD_BIN:-}" ]; then
-  if [ -x "$PINNED_BLOOD" ]; then
-    BLOOD_BIN="$PINNED_BLOOD"
-  elif command -v blood >/dev/null 2>&1; then
-    BLOOD_BIN="$(command -v blood)"
-  fi
-fi
-
-if [ -z "${BLOOD_BIN:-}" ] || [ ! -x "$BLOOD_BIN" ]; then
-  echo "error: Blood compiler not found. Set BLOOD_BIN to a Blood 0.0.23 binary." >&2
+BLOOD_BIN=$(command -v "${BLOOD_BIN:-blood}") || {
+  echo "Blood compiler not found. Set BLOOD_BIN or put blood on PATH." >&2
   exit 1
-fi
-
+}
 case "$BLOOD_BIN" in
   /*) ;;
   *) BLOOD_BIN="$PWD/$BLOOD_BIN" ;;
 esac
+case "$("$BLOOD_BIN" --version)" in
+  "blood 0.0.23"|"blood 0.0.23 "*) ;;
+  *) echo "Set BLOOD_BIN to a Blood 0.0.23 compiler." >&2; exit 1 ;;
+esac
+
+cd "$(dirname "$0")/.."
 mkdir -p .scratch
 stage=$(mktemp -d "$PWD/.scratch/build.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT

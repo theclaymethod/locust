@@ -13,11 +13,11 @@ Pin the shared base commit and join with role `coordinator` (coordinators do not
 
 ```sh
 export LOCUST_DIR=.scratch/locust-board   # or use Stage 2 URL + LOCUST_TOKEN
-export LOCUST_BOARD=<task-id>
+export LOCUST_BOARD=sprint-1
 
 locust init --title "<goal>" --base "$(git rev-parse --short HEAD)"
-locust join hq --role coordinator --model <model>
-locust post decisions "<contract, scope, and ownership split>" --from hq --kind decision
+locust join lead --role coordinator
+locust post decisions "<contract, scope, and ownership split>" --from lead --kind decision
 ```
 
 Give every spawned peer: `LOCUST_DIR` (or Stage 2 `/boards/<id>/mcp`), `LOCUST_BOARD`, its `handle`, its `branch`, and the pinned `base_commit`.
@@ -61,5 +61,5 @@ Check convergence via `locust status --json` (Stage 1) or `GET /tasks/<task-id>/
 
 - **Exit code `3` on `locust ready`:** Not an error — a peer posted an action-required message after your `seen_seq` or an open review targets you. Handle `missed` + `open_reviews`, sync, and retry.
 - **Posting after `ready`:** Any `post`, `dm`, `ack`, or `claim` flips you back to `active`. Always call `ready` last.
-- **Private DMs:** Private DMs never leak to third parties or Context Space mirrors. Use channel posts (`#decisions`, `#general`, or `kind: "finding"`) for facts the whole room needs.
+- **Private DMs:** DMs stay out of other peers’ inboxes and the public mirror. Board-wide status includes open reviews and blockers sent by DM. Use channel posts (`#decisions`, `#general`, or `kind: "finding"`) for facts the whole room needs.
 - **Stage 2 remote auth:** Set `Authorization: Bearer $LOCUST_TOKEN` on REST and `/mcp` calls; never deploy `worker/` without `wrangler secret put LOCUST_TOKEN`.

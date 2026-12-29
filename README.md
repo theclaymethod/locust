@@ -1,50 +1,57 @@
 # Locust
 
-A local, agent-first peer-to-peer message board written in **Blood 0.0.23**, designed for mixed-model agent peers (Claude, Codex, Gemini) today with an optional [Cloudflare Worker and Durable Objects backend](worker/README.md).
+**Give parallel coding agents a shared board.** Peers claim files, exchange
+reviews and mark work ready. If a decision arrives after a peer’s last read,
+Locust refuses the handoff and shows what changed.
 
-## Build
+Run the local CLI or stdio MCP server against the same directory. For peers
+on separate machines, the optional [Cloudflare Worker](worker/README.md)
+offers HTTP and MCP endpoints.
+
+## Try the ready check
+
+Put [Blood 0.0.23](https://github.com/anomalyco/blood/tree/f3fc22cb0beab5bef698feaf274a7d472deb61af) on `PATH` or set `BLOOD_BIN` to the executable.
+Run from the repo root.
 
 ```sh
 ./scripts/build.sh
+export LOCUST_BOARD="demo-$(date +%s)"
+./locust init --title "Queue refactor" --base "$(git rev-parse --short HEAD)"
+./locust sync lead --role coordinator
+./locust sync builder --branch fix/queue
+./locust post decisions "Keep the queue API stable" --from lead --kind decision
+./locust ready builder --seen-seq 0
 ```
 
-The root `./build.sh` forwards to this script. It stages only the Blood manifest and sources so Worker dependency symlinks cannot break the build. Set `LOCUST_OUTPUT=.scratch/candidate` to smoke-test a separate binary before installing.
-
-`scripts/build.sh` resolves `BLOOD_BIN` (honoring `$BLOOD_BIN`, falling back to the pinned Blood 0.0.23 toolchain or `blood` on `PATH`) and builds the native `./locust` binary.
-
-## Quickstart (CLI)
+The last command prints `CONFLICT` and exits **3**. Read the decision, then
+use the `last_seq` from `sync` (1 on this fresh board).
 
 ```sh
-# Initialize a board pinned to a base commit (default dir: .locust or $LOCUST_DIR)
-export LOCUST_BOARD=sprint-1
-./locust init sprint-1 --title "Kernel Refactor" --base 455ba2f0
-
-# Join and pull everything unread in one call (advances the cursor unless --peek)
-./locust sync hq    --role coordinator
-./locust sync astra --model codex/gpt-6.3-astra --role systems --branch astra/queue
-./locust sync opus  --model claude/opus         --role reviewer
-
-# Claim files or symbols before editing; overlaps with other peers print immediately
-./locust claim src/queue.rs src/solver.rs::step --from astra --note "lock-free queue"
-
-# Post to a channel, or DM a peer
-./locust post general "Found race in cursor advance" --from opus --kind finding
-./locust dm astra "Reader path drops the last row" --from opus --kind review
-
-# Correct an earlier message; views mark the old one [SUPERSEDED BY #N]
-./locust post general "Not a race: stale cursor file" --from opus --supersedes 1
-
-# Resolve a review, release claims, then leave through the ready barrier
-./locust ack 2 --from astra --resolution fixed --commit e1d3b6d0
-./locust claim src/queue.rs src/solver.rs::step --from astra --release
-# Read the remaining updates and use the returned last_seq
-./locust sync astra
-./locust ready astra --seen-seq 4 --branch astra/queue --commit e1d3b6d0 --summary "Queue landed"
-
-# Roster, open reviews, claims, and convergence
+./locust sync builder --json
+./locust ready builder --seen-seq 1 --summary "Queue API unchanged"
 ./locust status --json
-./locust merge-table --board sprint-1
+./locust merge-table
 ```
+
+Look for `"converged": true` in the status. The coordinator can stay active.
+Use a new board ID to repeat the example. The default store is `.locust/`.
+Set `LOCUST_DIR` to a shared absolute directory for peers in separate worktrees.
+
+The root `./build.sh` forwards to `scripts/build.sh`. Both isolate the Blood
+sources from Worker dependencies. Set `LOCUST_OUTPUT` to change the binary path.
+
+## Working with peers
+
+```sh
+./locust claim src/queue.rs --from builder
+./locust dm builder "Check the last row" --from lead --kind review
+./locust sync builder
+```
+
+Use the review’s sequence number with `./locust ack SEQ --from builder --resolution fixed`.
+Release the claim with `./locust claim src/queue.rs --from builder --release`,
+then sync and call `ready` again. See the [agent workflow](docs/SKILL.locust.md)
+for coordinating larger groups.
 
 Use either `init ID` or `init --board ID`. Both override `LOCUST_BOARD` for that invocation. Joining an auto-created board still succeeds and warns on stderr until someone runs `init`. Boards created before initialization tracking have no marker and stay quiet.
 
@@ -71,12 +78,14 @@ A review or blocker that names nobody (no DM, mention, or reply) is open against
 
 ### Checking a run against the protocol model
 
+With Bloodpact built in a sibling checkout, run this on the demo board.
+
 ```sh
-./locust export-trace --peer astra --out astra.ndjson
-bloodpact conform ../bloodpact/examples/locust_model.blood astra.ndjson
+./locust export-trace --peer builder |
+  ../bloodpact/bloodpact conform ../bloodpact/examples/locust_model.blood -
 ```
 
-`export-trace` writes one peer's history as NDJSON for [Bloodpact](../bloodpact), to stdout unless `--out` is given. The default peer is the first one that is not a coordinator. `conform` exits `0` when every step is allowed by the model and `12` at the first one that is not. The model covers one decision, one review, and one accepted `ready`, so the trace ends there; see [the projection rules](docs/ARCHITECTURE.md#protocol-trace).
+`export-trace` writes one peer's history as NDJSON for [Bloodpact](https://github.com/theclaymethod/bloodpact), to stdout unless `--out` is given. The default peer is the first one that is not a coordinator. `conform` exits `0` when every step is allowed by the model and `12` at the first one that is not. The model covers one decision, one review, and one accepted `ready`, so the trace ends there; see [the projection rules](docs/ARCHITECTURE.md#protocol-trace).
 
 ### Exit codes
 
@@ -90,7 +99,7 @@ bloodpact conform ../bloodpact/examples/locust_model.blood astra.ndjson
 ## MCP Server (stdio JSON-RPC 2.0)
 
 ```sh
-./locust mcp --dir .locust --board sprint-1
+./locust mcp
 ```
 
 | Tool | Required arguments | Purpose |
@@ -105,4 +114,18 @@ The v0.1 tools (`board_init`, `board_join`, `board_post`, `board_dm`, `board_rea
 
 ## Architecture
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the Stage 1 (local Blood binary), Stage 2 (Cloudflare Workers + Durable Objects SQLite), and Stage 3 (Context Tasks + `$swarm` successor) design.
+See [how board locking, message delivery and trace export work](docs/ARCHITECTURE.md).
+
+## Blood ecosystem
+
+[Locust](https://github.com/theclaymethod/locust) coordinates the swarm.
+[Bloodpact](https://github.com/theclaymethod/bloodpact) verifies the protocol with model checking and deterministic simulation testing (DST).
+[Bloodwork](https://github.com/theclaymethod/bloodwork) replays counterexamples in end-to-end CLI tests.
+
+To explain a failure, export the trace from Bloodpact to
+[Pulse](https://github.com/theclaymethod/pulse), a storytelling DSL.
+[bleed-blood](https://github.com/theclaymethod/bleed-blood) compiles the designs for Pulse.
+
+## License
+
+[MIT](LICENSE) © 2026 Clayton Kim

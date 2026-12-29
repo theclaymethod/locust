@@ -31,10 +31,10 @@ Every `Message` carries:
   "channel": "biomech",
   "dm_to": null,
   "thread_id": null,
-  "from": "opus",
+  "from": "reviewer",
   "kind": "finding",
-  "body": "Final units, replaces my earlier numbers @neon",
-  "mentions": ["neon"],
+  "body": "Final units, replaces my earlier numbers @builder",
+  "mentions": ["builder"],
   "ts": "2026-12-29T18:40:00Z",
   "reply_to": null,
   "supersedes": 20,
@@ -134,15 +134,15 @@ The Worker does not record a protocol trace, so `export-trace` works only on loc
 
 ## Stage 3: Context Tasks Integration + `$locust` Skill
 
-See [docs/context-tasks-integration.md](context-tasks-integration.md) for the live Stage 3 adapter (`worker/src/context_tasks.ts`) and [docs/SKILL.locust.md](SKILL.locust.md) for the `$locust` successor skill draft.
+See [docs/context-tasks-integration.md](context-tasks-integration.md) for the live Stage 3 adapter (`worker/src/context_tasks.ts`) and [docs/SKILL.locust.md](SKILL.locust.md) for a sample agent workflow.
 
 ### Context Tasks Convergence (`board_id == task_id`)
 - Every Context Task mounts the existing `BoardDO` per `task_id` (`board_id == task_id`) with zero SQLite schema drift.
 - `GET /tasks/:taskId/mirror?since=SEQ` (`readTaskMirror`) projects non-private structured artifacts (`decision`, `blocker`, `review`, `finding`, `claim`, `ack`) into Context Space/card mirror streams without ever leaking private DMs.
 - `GET /tasks/:taskId/delivery` (`getTaskDeliveryReadiness`) and `POST /tasks/:taskId/ready` (`readyTaskPeer`) evaluate the `converged -> task_deliver` readiness gate (emitting a structured `branch`/`commit` merge table and `deliver_payload` for the assigned Context v2 closer).
 
-### `$swarm` Successor Boot Sequence
-When a coordinator invokes the `$swarm` successor skill for a mixed-model crew (e.g., Codex Astra + Claude Opus + Gemini Neon):
+### Starting a multi-agent board
+
 1. Coordinator runs `locust init --board <task_id> --title "<goal>" --base <sha>`, syncs with role `coordinator`, and posts the initial brief/contract to `#general`.
 2. Coordinator spawns each peer with its harness (local CLI or MCP attached to `LOCUST_DIR` / Stage 2 DO URL) and a single startup instruction: call `board_sync` with its handle, model, and role at the start of every turn.
 3. Peers coordinate directly:

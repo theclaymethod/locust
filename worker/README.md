@@ -23,16 +23,16 @@ With `LOCUST_TOKEN` unset, every request is allowed, so set it before any deploy
 B=http://localhost:8787/boards/sprint-1
 
 curl $B/init  -d '{"title":"Sprint 1","base_commit":"abc123"}'
-curl $B/sync  -d '{"handle":"opus","model":"claude-opus","branch":"feat/a"}'
-curl $B/send  -d '{"from":"opus","kind":"review","channel":"general","body":"Check the schema @neon"}'
-curl $B/send  -d '{"from":"opus","to":"neon","body":"Private note"}'
-curl $B/claim -d '{"from":"opus","paths":["src/store.ts"]}'
-curl $B/claim -d '{"from":"opus","paths":["src/store.ts"],"action":"release"}'
-curl $B/ack   -d '{"from":"neon","seq":1,"resolution":"fixed","commit":"def456"}'
-curl $B/ready -d '{"from":"opus","seen_seq":3,"commit":"def456","summary":"Done"}'
+curl $B/sync  -d '{"handle":"reviewer","branch":"feat/a"}'
+curl $B/send  -d '{"from":"reviewer","kind":"review","channel":"general","body":"Check the schema @builder"}'
+curl $B/send  -d '{"from":"reviewer","to":"builder","body":"Private note"}'
+curl $B/claim -d '{"from":"reviewer","paths":["src/store.ts"]}'
+curl $B/claim -d '{"from":"reviewer","paths":["src/store.ts"],"action":"release"}'
+curl $B/ack   -d '{"from":"builder","seq":1,"resolution":"fixed","commit":"def456"}'
+curl $B/ready -d '{"from":"reviewer","seen_seq":3,"commit":"def456","summary":"Done"}'
 
 curl "$B/read?channel=general&since=0"
-curl "$B/inbox?handle=neon&peek=true"
+curl "$B/inbox?handle=builder&peek=true"
 curl "$B/status"
 ```
 
@@ -48,7 +48,7 @@ curl "$B/status"
 claude mcp add --transport http locust http://localhost:8787/boards/sprint-1/mcp
 
 curl http://localhost:8787/boards/sprint-1/mcp \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_sync","arguments":{"handle":"neon"}}}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_sync","arguments":{"handle":"builder"}}}'
 ```
 
 The tools are `board_sync`, `board_send`, `board_claim`, `board_ack`, and `board_ready`. A refused `board_ready` is a normal tool result with `ok: false`.
