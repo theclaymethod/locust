@@ -1,0 +1,192 @@
+namespace locust
+
+// Minimal stdio JSON-RPC 2.0 MCP server (`locust mcp`).
+// Speaks newline-delimited JSON-RPC over stdin/stdout so Claude, Codex, and Gemini
+// harnesses can attach directly to a local Locust board.
+
+const MCP_INIT_RESULT: str = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"locust\",\"version\":\"0.1.0\"}}"
+
+const MCP_TOOLS_LIST_RESULT: str = "{\"tools\":[{\"name\":\"board_init\",\"description\":\"Initialize or update a Locust board room.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\",\"description\":\"Board ID (default: default)\"},\"title\":{\"type\":\"string\",\"description\":\"Human-readable board title\"}},\"additionalProperties\":false}},{\"name\":\"board_join\",\"description\":\"Register or update an agent peer on a board.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"handle\":{\"type\":\"string\",\"description\":\"Agent handle (e.g. astra, opus, neon)\"},\"board\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"role\":{\"type\":\"string\"}},\"required\":[\"handle\"],\"additionalProperties\":false}},{\"name\":\"board_post\",\"description\":\"Post a message to a board channel.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"channel\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"board\":{\"type\":\"string\"},\"thread\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\",\"enum\":[\"post\",\"finding\",\"blocker\",\"claim\",\"decision\"]}},\"required\":[\"channel\",\"message\",\"from\"],\"additionalProperties\":false}},{\"name\":\"board_dm\",\"description\":\"Send a private direct message to a peer handle.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"board\":{\"type\":\"string\"},\"thread\":{\"type\":\"string\"}},\"required\":[\"to\",\"message\",\"from\"],\"additionalProperties\":false}},{\"name\":\"board_read\",\"description\":\"Read messages from a channel since an optional sequence number.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"channel\":{\"type\":\"string\"},\"board\":{\"type\":\"string\"},\"since\":{\"type\":\"integer\",\"minimum\":0},\"thread\":{\"type\":\"string\"}},\"required\":[\"channel\"],\"additionalProperties\":false}},{\"name\":\"board_inbox\",\"description\":\"Fetch unread DMs, @mentions, and channel messages for an agent; advances cursor unless peek is true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"handle\":{\"type\":\"string\"},\"board\":{\"type\":\"string\"},\"peek\":{\"type\":\"boolean\"}},\"required\":[\"handle\"],\"additionalProperties\":false}},{\"name\":\"board_status\",\"description\":\"Inspect board roster, message counts, unread counts, blockers, and decisions.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"}},\"additionalProperties\":false}}]}"
+
+fn mcp_tool_ok(payload_json: str) -> str {
+    let items = Vec.new<McpTextContent>()
+    items.push(McpTextContent { kind: "text", text: payload_json.clone() })
+    std.json.encode(McpToolResult { content: items, is_error: false })
+}
+
+fn mcp_tool_err(message: str) -> str {
+    let items = Vec.new<McpTextContent>()
+    items.push(McpTextContent { kind: "text", text: message.clone() })
+    std.json.encode(McpToolResult { content: items, is_error: true })
+}
+
+fn handle_mcp_tool(root_dir: str, default_board: str, name: str, args: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let board_id = json_str(args, "board") ?? default_board.clone()
+    if !is_valid_id(board_id) {
+        return mcp_tool_err("invalid board id: $board_id")
+    }
+    if name == "board_init" {
+        let title = json_str(args, "title")
+        let board = store_init(root_dir, board_id, title)?
+        return mcp_tool_ok(std.json.encode(board))
+    }
+    if name == "board_join" {
+        let handle = if json_str(args, "handle") is .Some(h) { h } else {
+            return mcp_tool_err("handle is required")
+        }
+        if !is_valid_id(handle) { return mcp_tool_err("invalid handle: $handle") }
+        let model = json_str(args, "model") ?? "unknown"
+        let role = json_str(args, "role") ?? "peer"
+        let agent = store_join(root_dir, board_id, handle, model, role)?
+        return mcp_tool_ok(std.json.encode(agent))
+    }
+    if name == "board_post" {
+        let channel = if json_str(args, "channel") is .Some(c) { c } else {
+            return mcp_tool_err("channel is required")
+        }
+        let body = if json_str(args, "message") is .Some(m) { m } else {
+            return mcp_tool_err("message is required")
+        }
+        let from = if json_str(args, "from") is .Some(f) { f } else {
+            return mcp_tool_err("from is required")
+        }
+        let kind = json_str(args, "kind") ?? "post"
+        if !is_valid_kind(kind) || kind == "dm" {
+            return mcp_tool_err("invalid kind: $kind (expected post|finding|blocker|claim|decision)")
+        }
+        let thread_id = json_str(args, "thread")
+        let msg = store_post(root_dir, board_id, channel, from, kind, body, thread_id)?
+        return mcp_tool_ok(std.json.encode(msg))
+    }
+    if name == "board_dm" {
+        let to = if json_str(args, "to") is .Some(t) { t } else {
+            return mcp_tool_err("to is required")
+        }
+        let body = if json_str(args, "message") is .Some(m) { m } else {
+            return mcp_tool_err("message is required")
+        }
+        let from = if json_str(args, "from") is .Some(f) { f } else {
+            return mcp_tool_err("from is required")
+        }
+        let thread_id = json_str(args, "thread")
+        let msg = store_dm(root_dir, board_id, to, from, body, thread_id)?
+        return mcp_tool_ok(std.json.encode(msg))
+    }
+    if name == "board_read" {
+        let channel = if json_str(args, "channel") is .Some(c) { c } else {
+            return mcp_tool_err("channel is required")
+        }
+        let since = json_u64(args, "since") ?? 0
+        let thread_id = json_str(args, "thread")
+        let res = store_read(root_dir, board_id, channel, since, thread_id)?
+        return mcp_tool_ok(std.json.encode(res))
+    }
+    if name == "board_inbox" {
+        let handle = if json_str(args, "handle") is .Some(h) { h } else {
+            return mcp_tool_err("handle is required")
+        }
+        let peek = json_bool(args, "peek") ?? false
+        let res = store_inbox(root_dir, board_id, handle, peek)?
+        return mcp_tool_ok(std.json.encode(res))
+    }
+    if name == "board_status" {
+        let status = store_status(root_dir, board_id)?
+        return mcp_tool_ok(std.json.encode(status))
+    }
+    mcp_tool_err("unknown tool: $name")
+}
+
+fn handle_mcp_line(root_dir: str, default_board: str, line: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let req = try {
+        std.json.Value.parse(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .Some(rpc_err_json("null", -32700, "Parse error"))
+    }
+    let id_opt = rpc_id_json(req)
+    let method = if json_str(req, "method") is .Some(m) { m } else {
+        if id_opt is .Some(id_json) {
+            return .Some(rpc_err_json(id_json, -32600, "Invalid Request: missing method"))
+        }
+        return .None
+    }
+    // Notifications have no id and must not receive a response.
+    let id_json = if id_opt is .Some(id) { id } else { return .None }
+
+    if method == "initialize" {
+        return .Some(rpc_ok_json(id_json, MCP_INIT_RESULT))
+    }
+    if method == "ping" {
+        return .Some(rpc_ok_json(id_json, "{}"))
+    }
+    if method == "tools/list" {
+        return .Some(rpc_ok_json(id_json, MCP_TOOLS_LIST_RESULT))
+    }
+    if method == "tools/call" {
+        let params = if req.get_view("params") is .Some(p) { p } else {
+            return .Some(rpc_err_json(id_json, -32602, "Invalid params"))
+        }
+        let tool_name = if json_str(params, "name") is .Some(n) { n } else {
+            return .Some(rpc_err_json(id_json, -32602, "Invalid params: missing tool name"))
+        }
+        let result_json = if params.get_view("arguments") is .Some(a) {
+            handle_mcp_tool(root_dir, default_board, tool_name, a)?
+        } else {
+            handle_mcp_tool(root_dir, default_board, tool_name, std.json.Value.Null)?
+        }
+        return .Some(rpc_ok_json(id_json, result_json))
+    }
+    .Some(rpc_err_json(id_json, -32601, "Method not found: $method"))
+}
+
+fn run_mcp(root_dir: str, default_board: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 { break }
+        pending.push_bytes(chunk.view_of())
+
+        // Drain all complete newline-delimited frames from `pending`.
+        loop {
+            let bytes = pending.view_of()
+            let nl_pos: Option<u64> = .None
+            for i in 0..bytes.len() {
+                if bytes[i] == '\n' {
+                    nl_pos = .Some(i)
+                    break
+                }
+            }
+            if nl_pos is .Some(pos) {
+                let line_bytes = std.bytes.Bytes.new()
+                if pos > 0 {
+                    line_bytes.push_bytes(bytes[0..pos])
+                }
+                let rest = std.bytes.Bytes.new()
+                if pos + 1 < bytes.len() {
+                    rest.push_bytes(bytes[pos + 1..bytes.len()])
+                }
+                pending = rest
+                let line = try { line_bytes.to_str()? } catch { std.Malformed { .. } => "" }
+                if handle_mcp_line(root_dir, default_board, line)? is .Some(reply) {
+                    std.sys.Stdio.write_out("$reply\n")?
+                }
+            } else {
+                break
+            }
+        }
+    }
+    // Flush any trailing line without final newline on EOF.
+    if !pending.is_empty() {
+        let line = try { pending.to_str()? } catch { std.Malformed { .. } => "" }
+        if handle_mcp_line(root_dir, default_board, line)? is .Some(reply) {
+            std.sys.Stdio.write_out("$reply\n")?
+        }
+    }
+    0
+}

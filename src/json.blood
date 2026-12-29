@@ -1,0 +1,65 @@
+namespace locust
+
+@derive(std.Json)
+struct RpcError {
+    code: i64,
+    message: str,
+}
+
+@derive(std.Json)
+struct McpTextContent {
+    @std.Json(rename: "type") kind: str,
+    text: str,
+}
+
+@derive(std.Json)
+struct McpToolResult {
+    content: Vec<McpTextContent>,
+    @std.Json(rename: "isError") is_error: bool,
+}
+
+fn pretty_json(raw: str) -> str {
+    try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => raw.clone()
+    }
+}
+
+fn json_str(obj: std.json.Value, key: str) -> Option<str> {
+    if obj.get_view(key) is .Some(value) { return value.as_str() }
+    .None
+}
+
+fn json_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    if obj.get_view(key) is .Some(value) { return value.as_u64() }
+    .None
+}
+
+fn json_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    if obj.get_view(key) is .Some(value) { return value.as_bool() }
+    .None
+}
+
+/// Encodes a JSON-RPC 2.0 success response, preserving the raw JSON `id` token.
+fn rpc_ok_json(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":$result_json}"
+}
+
+/// Encodes a JSON-RPC 2.0 error response, preserving the raw JSON `id` token.
+fn rpc_err_json(id_json: str, code: i64, message: str) -> str {
+    let err = std.json.encode(RpcError { code, message: message.clone() })
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":$err}"
+}
+
+/// Encodes the `id` field of a parsed JSON-RPC request back to valid JSON.
+fn rpc_id_json(req: std.json.Value) -> Option<str> {
+    if req.get_view("id") is .Some(val) {
+        if val.is_null() { return .Some("null") }
+        if val.as_str() is .Some(s) { return .Some(std.json.encode(s)) }
+        if val.as_i64() is .Some(n) { return .Some("$n") }
+        if val.as_u64() is .Some(n) { return .Some("$n") }
+        return .Some("null")
+    }
+    .None
+}

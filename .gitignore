@@ -1,0 +1,9 @@
+# Compiled binary
+/locust
+
+# Local runtime state & scratch verification
+.locust/
+.scratch/
+.blood/
+*.tmp
+.DS_Store

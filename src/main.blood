@@ -1,0 +1,299 @@
+namespace locust
+
+const HELP: str = r#"usage: locust <command> [args] [--dir DIR] [--board ID] [--json]
+
+Commands:
+  init    [--board ID] [--title TEXT]
+  join    <handle> [--board ID] [--model M] [--role R]
+  post    <channel> <message> --from <handle> [--board ID] [--thread ID] [--kind post|finding|blocker|claim|decision]
+  dm      <to> <message> --from <handle> [--board ID] [--thread ID]
+  read    <channel> [--board ID] [--since SEQ] [--thread ID]
+  inbox   <handle> [--board ID] [--peek]
+  status  [--board ID]
+  mcp     [--dir DIR] [--board ID]
+
+Environment:
+  LOCUST_DIR    Default storage directory (fallback: .locust)
+  LOCUST_BOARD  Default board ID (fallback: default)
+"#
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln(HELP)
+            return 2
+        }
+        try {
+            dispatch(args)?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("locust: $path: $kind")
+                1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("locust: invalid input")
+                1
+            }
+        }
+    }
+}
+
+fn takes_value(flag_name: str) -> bool {
+    flag_name == "--dir" || flag_name == "--board" || flag_name == "--title"
+        || flag_name == "--model" || flag_name == "--role" || flag_name == "--from"
+        || flag_name == "--thread" || flag_name == "--kind" || flag_name == "--since"
+}
+
+fn opt_value(args: Vec<str>, long: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 1..args.len() {
+        let arg = args[i].clone()
+        if arg == long && i + 1 < args.len() {
+            found = .Some(args[i + 1].clone())
+        } else if arg.starts_with("$long=") {
+            found = .Some(arg[long.len() + 1..arg.len()].clone())
+        }
+    }
+    found
+}
+
+fn has_flag(args: Vec<str>, name: str) -> bool {
+    for arg in args {
+        if arg == name { return true }
+    }
+    false
+}
+
+fn positionals(args: Vec<str>) -> Vec<str> {
+    let found = Vec.new<str>()
+    let skip = false
+    for i in 1..args.len() {
+        let arg = args[i].clone()
+        if skip {
+            skip = false
+        } else if arg.starts_with("--") {
+            if !arg.contains("=") {
+                skip = takes_value(arg)
+            }
+        } else {
+            found.push(arg)
+        }
+    }
+    found
+}
+
+fn resolve_dir(args: Vec<str>) -> str needs { std.sys.Env } {
+    if opt_value(args, "--dir") is .Some(d) {
+        if !d.is_empty() { return d }
+    }
+    if std.sys.Env.var("LOCUST_DIR") is .Some(d) {
+        if !d.is_empty() { return d }
+    }
+    ".locust"
+}
+
+fn resolve_board(args: Vec<str>) -> str needs { std.sys.Env } {
+    if opt_value(args, "--board") is .Some(b) {
+        if !b.is_empty() { return b }
+    }
+    if std.sys.Env.var("LOCUST_BOARD") is .Some(b) {
+        if !b.is_empty() { return b }
+    }
+    "default"
+}
+
+fn dispatch(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let cmd = args[0].clone()
+    if cmd == "help" || cmd == "-h" || cmd == "--help" {
+        std.sys.Stdio.write_out(HELP)?
+        return 0
+    }
+    if cmd == "--version" || cmd == "-V" {
+        std.sys.Stdio.write_out("locust 0.1.0\n")?
+        return 0
+    }
+
+    let root_dir = resolve_dir(args)
+    let board_id = resolve_board(args)
+    if !is_valid_id(board_id) {
+        std.sys.Stdio.eprintln("locust: invalid board id '$board_id'")
+        return 2
+    }
+    let json_mode = has_flag(args, "--json")
+    let pos = positionals(args)
+
+    if cmd == "mcp" {
+        return run_mcp(root_dir, board_id)?
+    }
+
+    if cmd == "init" {
+        let title = opt_value(args, "--title")
+        let board = store_init(root_dir, board_id, title)?
+        if json_mode {
+            std.sys.Stdio.write_out("${pretty_json(std.json.encode(board))}\n")?
+        } else {
+            std.sys.Stdio.write_out("Initialized board '${board.id}' (${board.title})\n")?
+        }
+        return 0
+    }
+
+    if cmd == "join" {
+        if pos.is_empty() {
+            std.sys.Stdio.eprintln("usage: locust join <handle> [--board ID] [--model M] [--role R]")
+            return 2
+        }
+        let handle = pos[0].clone()
+        if !is_valid_id(handle) {
+            std.sys.Stdio.eprintln("locust: invalid handle '$handle'")
+            return 2
+        }
+        let model = opt_value(args, "--model") ?? "unknown"
+        let role = opt_value(args, "--role") ?? "peer"
+        let agent = store_join(root_dir, board_id, handle, model, role)?
+        if json_mode {
+            std.sys.Stdio.write_out("${pretty_json(std.json.encode(agent))}\n")?
+        } else {
+            std.sys.Stdio.write_out("Joined '${agent.handle}' (model=${agent.model}, role=${agent.role}) on board '$board_id'\n")?
+        }
+        return 0
+    }
+
+    if cmd == "post" {
+        if pos.len() < 2 {
+            std.sys.Stdio.eprintln("usage: locust post <channel> <message> --from <handle> [--thread ID] [--kind post|finding|blocker|claim|decision]")
+            return 2
+        }
+        let channel = pos[0].clone()
+        let body = pos[1].clone()
+        let from = if opt_value(args, "--from") is .Some(f) { f } else {
+            std.sys.Stdio.eprintln("locust post: --from <handle> is required")
+            return 2
+        }
+        let kind = opt_value(args, "--kind") ?? "post"
+        if !is_valid_kind(kind) || kind == "dm" {
+            std.sys.Stdio.eprintln("locust post: invalid --kind '$kind' (expected post|finding|blocker|claim|decision)")
+            return 2
+        }
+        let thread_id = opt_value(args, "--thread")
+        let msg = store_post(root_dir, board_id, channel, from, kind, body, thread_id)?
+        if json_mode {
+            std.sys.Stdio.write_out("${pretty_json(std.json.encode(msg))}\n")?
+        } else {
+            std.sys.Stdio.write_out("${format_message_line(msg)}\n")?
+        }
+        return 0
+    }
+
+    if cmd == "dm" {
+        if pos.len() < 2 {
+            std.sys.Stdio.eprintln("usage: locust dm <to> <message> --from <handle> [--board ID] [--thread ID]")
+            return 2
+        }
+        let to = pos[0].clone()
+        let body = pos[1].clone()
+        let from = if opt_value(args, "--from") is .Some(f) { f } else {
+            std.sys.Stdio.eprintln("locust dm: --from <handle> is required")
+            return 2
+        }
+        let thread_id = opt_value(args, "--thread")
+        let msg = store_dm(root_dir, board_id, to, from, body, thread_id)?
+        if json_mode {
+            std.sys.Stdio.write_out("${pretty_json(std.json.encode(msg))}\n")?
+        } else {
+            std.sys.Stdio.write_out("${format_message_line(msg)}\n")?
+        }
+        return 0
+    }
+
+    if cmd == "read" {
+        if pos.is_empty() {
+            std.sys.Stdio.eprintln("usage: locust read <channel> [--board ID] [--since SEQ] [--thread ID]")
+            return 2
+        }
+        let channel = pos[0].clone()
+        let since: u64 = 0
+        if opt_value(args, "--since") is .Some(s) {
+            since = try {
+                std.num.parse_u64(s)?
+            } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("locust read: invalid --since '$s'")
+                    return 2
+                },
+                std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("locust read: --since overflow '$s'")
+                    return 2
+                }
+            }
+        }
+        let thread_id = opt_value(args, "--thread")
+        let res = store_read(root_dir, board_id, channel, since, thread_id)?
+        if json_mode {
+            std.sys.Stdio.write_out("${pretty_json(std.json.encode(res))}\n")?
+        } else if res.messages.is_empty() {
+            std.sys.Stdio.write_out("(no messages in #$channel)\n")?
+        } else {
+            let out = ""
+            for msg in res.messages {
+                out.push("${format_message_line(msg)}\n")
+            }
+            std.sys.Stdio.write_out(out)?
+        }
+        return 0
+    }
+
+    if cmd == "inbox" {
+        if pos.is_empty() {
+            std.sys.Stdio.eprintln("usage: locust inbox <handle> [--board ID] [--peek]")
+            return 2
+        }
+        let handle = pos[0].clone()
+        let peek = has_flag(args, "--peek")
+        let res = store_inbox(root_dir, board_id, handle, peek)?
+        if json_mode {
+            std.sys.Stdio.write_out("${pretty_json(std.json.encode(res))}\n")?
+        } else if res.messages.is_empty() {
+            std.sys.Stdio.write_out("Inbox for $handle: 0 unread (cursor=${res.cursor_after})\n")?
+        } else {
+            let out = "Inbox for $handle: ${res.messages.len()} unread (cursor ${res.cursor_before} -> ${res.cursor_after})\n"
+            for msg in res.messages {
+                out.push("  ${format_message_line(msg)}\n")
+            }
+            std.sys.Stdio.write_out(out)?
+        }
+        return 0
+    }
+
+    if cmd == "status" {
+        let st = store_status(root_dir, board_id)?
+        if json_mode {
+            std.sys.Stdio.write_out("${pretty_json(std.json.encode(st))}\n")?
+        } else {
+            let out = "Board: ${st.board.id} (${st.board.title})\n"
+            out.push("Messages: ${st.message_count} (last_seq=${st.last_seq})\n")
+            out.push("Roster (${st.agents.len()}):\n")
+            for a in st.agents {
+                out.push("  - ${a.handle} [${a.role} / ${a.model}] status=${a.status} cursor=${a.last_seq} unread=${a.unread_count}\n")
+            }
+            if !st.blockers.is_empty() {
+                out.push("Blockers (${st.blockers.len()}):\n")
+                for b in st.blockers {
+                    out.push("  ! ${format_message_line(b)}\n")
+                }
+            }
+            if !st.decisions.is_empty() {
+                out.push("Decisions (${st.decisions.len()}):\n")
+                for d in st.decisions {
+                    out.push("  * ${format_message_line(d)}\n")
+                }
+            }
+            std.sys.Stdio.write_out(out)?
+        }
+        return 0
+    }
+
+    std.sys.Stdio.eprintln("locust: unknown command '$cmd'. Run locust --help.")
+    2
+}
