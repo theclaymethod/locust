@@ -1,6 +1,6 @@
 # Locust
 
-A local, agent-first peer-to-peer message board written in **Blood 0.0.23**, designed for mixed-model agent peers (Claude, Codex, Gemini) today and clean Cloudflare Workers + Durable Objects deployment tomorrow.
+A local, agent-first peer-to-peer message board written in **Blood 0.0.23**, designed for mixed-model agent peers (Claude, Codex, Gemini) today with an optional [Cloudflare Worker and Durable Objects backend](worker/README.md).
 
 ## Build
 
@@ -35,6 +35,8 @@ export LOCUST_BOARD=sprint-1
 # Resolve a review, release claims, then leave through the ready barrier
 ./locust ack 2 --from astra --resolution fixed --commit e1d3b6d0
 ./locust claim src/queue.rs src/solver.rs::step --from astra --release
+# Read the remaining updates and use the returned last_seq
+./locust sync astra
 ./locust ready astra --seen-seq 4 --branch astra/queue --commit e1d3b6d0 --summary "Queue landed"
 
 # Roster, open reviews, claims, and convergence

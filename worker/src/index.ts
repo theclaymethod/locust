@@ -63,7 +63,13 @@ async function isAuthorized(request: Request, env: Env): Promise<boolean> {
 
 /** An empty body is allowed, since `init` needs no fields. */
 async function bodyArgs(request: Request): Promise<Args> {
-  const text = await request.text();
+  const bytes = await request.arrayBuffer();
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new ArgError("request body must be UTF-8");
+  }
   if (text.trim() === "") return {};
   let body: unknown;
   try {
@@ -75,12 +81,17 @@ async function bodyArgs(request: Request): Promise<Args> {
   return body;
 }
 
+function singleParam(params: URLSearchParams, key: string): string | null {
+  if (params.getAll(key).length > 1) throw new ArgError(`${key} may only be specified once`);
+  return params.get(key);
+}
+
 /** Gives numeric and boolean query parameters their JSON types; the rest stay strings. */
 function queryArgs(params: URLSearchParams): Args {
   const args: Record<string, unknown> = Object.fromEntries(params);
-  const since = params.get("since");
+  const since = singleParam(params, "since");
   if (since !== null && /^\d+$/.test(since)) args.since = Number(since);
-  const peek = params.get("peek");
+  const peek = singleParam(params, "peek");
   if (peek === "true" || peek === "false") args.peek = peek === "true";
   return args;
 }
@@ -99,7 +110,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (taskId !== undefined && taskAction !== undefined) {
     if (taskAction === "mirror") {
       if (request.method !== "GET") return methodNotAllowed("GET");
-      const rawSince = url.searchParams.get("since");
+      const rawSince = singleParam(url.searchParams, "since");
       const since = rawSince === null ? 0 : /^\d+$/.test(rawSince) ? Number(rawSince) : NaN;
       if (!Number.isSafeInteger(since)) throw new ArgError("since must be a non-negative integer");
       return Response.json(await readTaskMirror(env, taskId, since));
@@ -132,15 +143,22 @@ async function route(request: Request, env: Env): Promise<Response> {
   return Response.json(result, { status: refused ? 409 : 200 });
 }
 
+async function respond(request: Request, env: Env): Promise<Response> {
+  try {
+    return await route(request, env);
+  } catch (error) {
+    if (error instanceof ArgError) return errorResponse(400, error.message);
+    if (error instanceof UnknownSeqError) return errorResponse(404, error.message);
+    console.error({ message: "request failed", method: request.method, error: String(error) });
+    return errorResponse(500, "internal error");
+  }
+}
+
 export default {
   async fetch(request, env): Promise<Response> {
-    try {
-      return await route(request, env);
-    } catch (error) {
-      if (error instanceof ArgError) return errorResponse(400, error.message);
-      if (error instanceof UnknownSeqError) return errorResponse(404, error.message);
-      console.error({ message: "request failed", method: request.method, error: String(error) });
-      return errorResponse(500, "internal error");
-    }
+    const response = await respond(request, env);
+    response.headers.set("Cache-Control", "no-store");
+    response.headers.set("X-Content-Type-Options", "nosniff");
+    return response;
   },
 } satisfies ExportedHandler<Env>;

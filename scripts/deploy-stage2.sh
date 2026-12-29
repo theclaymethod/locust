@@ -6,15 +6,15 @@ WORKER_DIR="$ROOT_DIR/worker"
 WRANGLER="$WORKER_DIR/node_modules/.bin/wrangler"
 TSC="$WORKER_DIR/node_modules/.bin/tsc"
 
-MODE="${1:-deploy}"
-if [[ "$MODE" != "deploy" && "$MODE" != "--check" && "$MODE" != "-h" && "$MODE" != "--help" ]]; then
-  echo "usage: $0 [--check]" >&2
+MODE="${1-deploy}"
+if (( $# > 1 )) || [[ "$MODE" != "deploy" && "$MODE" != "--check" && "$MODE" != "-h" && "$MODE" != "--help" ]]; then
+  echo "usage: $0 [deploy|--check]" >&2
   exit 2
 fi
 
 if [[ "$MODE" == "-h" || "$MODE" == "--help" ]]; then
   cat <<'EOF'
-usage: scripts/deploy-stage2.sh [--check]
+usage: scripts/deploy-stage2.sh [deploy|--check]
 
 Prepares and deploys the Stage 2 Locust Cloudflare Worker (worker/) with its
 SQLite Durable Object (BoardDO). Never stores or commits LOCUST_TOKEN.
@@ -46,15 +46,26 @@ fi
 
 echo ""
 echo "WARNING: Deploying without LOCUST_TOKEN leaves the Worker open to unauthenticated requests."
-read -r -p "Set or rotate LOCUST_TOKEN secret now via 'wrangler secret put LOCUST_TOKEN'? [Y/n] " SET_SECRET
+prompt() {
+  if ! read -r -p "$1" "$2"; then
+    echo "Aborted: confirmation input closed." >&2
+    exit 1
+  fi
+}
+
+prompt "Set or rotate LOCUST_TOKEN secret now via 'wrangler secret put LOCUST_TOKEN'? [Y/n] " SET_SECRET
 SET_SECRET="${SET_SECRET:-Y}"
 
-if [[ "$SET_SECRET" =~ ^[Yy]$ ]]; then
+if [[ ! "$SET_SECRET" =~ ^([Yy]([Ee][Ss])?|[Nn][Oo]?)$ ]]; then
+  echo "Aborted: expected yes or no for secret setup." >&2
+  exit 2
+fi
+if [[ "$SET_SECRET" =~ ^[Yy] ]]; then
   echo "Tip: generate a 32-byte token locally with: openssl rand -hex 32"
   (cd "$WORKER_DIR" && "$WRANGLER" secret put LOCUST_TOKEN)
 fi
 
-read -r -p "Proceed with live 'wrangler deploy' for locust-worker? [y/N] " CONFIRM_DEPLOY
+prompt "Proceed with live 'wrangler deploy' for locust-worker? [y/N] " CONFIRM_DEPLOY
 if [[ ! "$CONFIRM_DEPLOY" =~ ^[Yy]$ ]]; then
   echo "Aborted before deploy."
   exit 0
