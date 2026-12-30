@@ -534,7 +534,7 @@ fn store_inbox(
 }
 
 /// Joins or heartbeats `handle` and returns everything it has not read, in one call.
-fn store_sync(
+priv fn store_sync(
     root_dir: str,
     board_id: str,
     handle: str,

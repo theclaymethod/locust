@@ -313,7 +313,12 @@ fn run_mcp(root_dir: str, default_board: str, remote: Option<Remote>) -> u8
                     rest.push_bytes(bytes[pos + 1..bytes.len()])
                 }
                 pending = rest
-                let line = try { line_bytes.to_str()? } catch { std.Malformed { .. } => "" }
+                let line = try { line_bytes.to_str()? } catch {
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.write_out("${rpc_err_json("null", -32700, "Parse error: invalid UTF-8")}\n")?
+                        continue
+                    }
+                }
                 if answer_mcp_line(root_dir, default_board, remote, line) is .Some(reply) {
                     std.sys.Stdio.write_out("$reply\n")?
                 }
@@ -324,7 +329,12 @@ fn run_mcp(root_dir: str, default_board: str, remote: Option<Remote>) -> u8
     }
     // Flush any trailing line without final newline on EOF.
     if !pending.is_empty() {
-        let line = try { pending.to_str()? } catch { std.Malformed { .. } => "" }
+        let line = try { pending.to_str()? } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.write_out("${rpc_err_json("null", -32700, "Parse error: invalid UTF-8")}\n")?
+                return 0
+            }
+        }
         if answer_mcp_line(root_dir, default_board, remote, line) is .Some(reply) {
             std.sys.Stdio.write_out("$reply\n")?
         }

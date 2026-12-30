@@ -147,7 +147,7 @@ fn http_request(remote: Remote, method: str, path: str, json_body: Option<str>) 
     let out = try {
         run_curl(remote, method, "${remote.base_url}$path", json_body)?
     } catch {
-        std.sys.IoError { path, kind } => fail RemoteError { message: "remote request failed: $path: $kind" }
+        std.sys.IoError { path: io_path, kind } => fail RemoteError { message: "remote request failed: $io_path: $kind" }
     }
     if !(out.status is std.sys.Exit.Code { code: 0 }) {
         let detail = out.stderr.trim()
@@ -223,7 +223,7 @@ fn remote_join(remote: Remote, handle: str, patch: AgentPatch) -> Agent
     }))?
 }
 
-fn remote_sync(remote: Remote, handle: str, patch: AgentPatch, peek: bool, include_superseded: bool) -> SyncResult
+priv fn remote_sync(remote: Remote, handle: str, patch: AgentPatch, peek: bool, include_superseded: bool) -> SyncResult
     needs { std.sys.Process } fails { RemoteError } {
     board_post<SyncResult>(remote, "sync", std.json.encode(RemoteSync {
         handle: handle.clone(),

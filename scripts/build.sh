@@ -10,8 +10,8 @@ case "$BLOOD_BIN" in
   *) BLOOD_BIN="$PWD/$BLOOD_BIN" ;;
 esac
 case "$("$BLOOD_BIN" --version)" in
-  "blood 0.0.23"|"blood 0.0.23 "*) ;;
-  *) echo "Set BLOOD_BIN to a Blood 0.0.23 compiler." >&2; exit 1 ;;
+  "blood 0.0.27"|"blood 0.0.27 "*) ;;
+  *) echo "Set BLOOD_BIN to a Blood 0.0.27 compiler." >&2; exit 1 ;;
 esac
 
 cd "$(dirname "$0")/.."
