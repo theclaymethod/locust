@@ -6,6 +6,7 @@ import {
   findClaimConflicts,
   isActionRequiredFor,
   isReviewKind,
+  isRoutineNote,
   isVisibleToInbox,
   matchesChannel,
   mergeMentions,
@@ -147,6 +148,16 @@ export class BoardDO extends DurableObject<Env> {
     return this.#atomically(() => this.#ensureBoard(boardId, options.title, options.base_commit));
   }
 
+  /** Empties the board and restarts its `seq` at 1. The title and base commit stay unless given. */
+  reset(boardId: string, options: { title?: string; base_commit?: string } = {}): Board {
+    return this.#atomically(() => {
+      for (const table of ["messages", "agents", "cursors", "claims"]) this.#sql.exec(`DELETE FROM ${table}`);
+      this.#ensureBoard(boardId);
+      this.#sql.exec("UPDATE boards SET created_at = ? WHERE id = ?", now(), boardId);
+      return this.#ensureBoard(boardId, options.title, options.base_commit);
+    });
+  }
+
   join(boardId: string, input: JoinInput): Agent {
     return this.#atomically(() => {
       this.#ensureBoard(boardId);
@@ -274,18 +285,20 @@ export class BoardDO extends DurableObject<Env> {
     return this.#atomically(() => {
       this.#ensureBoard(boardId);
       const log = this.#log();
-      const unseen = log.messages.filter((msg) => msg.seq > seen_seq);
+      // A seen_seq past the end of the board, such as one from before a reset, proves nothing was
+      // read, so only the peer's own cursor counts.
+      const seen = seen_seq > log.lastSeq ? (this.#cursors().get(handle) ?? 0) : seen_seq;
+      const unseen = log.messages.filter((msg) => msg.seq > seen);
       const missed = unseen.filter((msg) => isActionRequiredFor(msg, handle, log));
       const fyi = unseen.filter(
         (msg) =>
-          msg.kind !== "ack" && isVisibleToInbox(msg, handle, seen_seq) && !isActionRequiredFor(msg, handle, log),
+          msg.kind !== "ack" && isVisibleToInbox(msg, handle, seen) && !isActionRequiredFor(msg, handle, log),
       );
       const openReviews = openReviewsFor(log, handle);
       const ok = missed.length === 0 && openReviews.length === 0;
       if (ok) {
         this.#registerAgent(handle, { status: "ready", commit, branch, summary });
-        // A seen_seq past the end of the board must not hide messages that do not exist yet.
-        this.#advanceCursor(handle, Math.min(seen_seq, log.lastSeq));
+        this.#advanceCursor(handle, seen);
       } else {
         this.#touchAgent(handle, { status: "active" });
       }
@@ -421,7 +434,7 @@ export class BoardDO extends DurableObject<Env> {
       msg.commit,
       msg.ts,
     );
-    this.#touchAgent(draft.from, { status: "active", commit: draft.commit });
+    this.#touchAgent(draft.from, { status: isRoutineNote(msg) ? undefined : "active", commit: draft.commit });
     if (isReviewKind(msg.kind)) this.#reopenTargets(msg);
     return msg;
   }

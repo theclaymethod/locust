@@ -4,6 +4,7 @@ const HELP: str = r#"usage: locust <command> [args] [--dir DIR] [--board ID] [--
        locust <command> [args] --remote [URL] [--board ID] [--json]
        locust login --url URL [--token-stdin]
 
+sync, ready, join and inbox also take the handle as --as HANDLE.
 Use --help for this guide or --version for the installed version.
 Board IDs and handles take 1–64 ASCII letters, digits, underscores or hyphens.
 Use --peek with sync or inbox to leave the read cursor unchanged.
@@ -12,13 +13,17 @@ For ready, use last_seq from your latest sync as --seen-seq.
 Remote boards, set up once per machine (paste the token at the prompt):
   locust login --url https://<your-worker>
 
-After login, naming a board (--board, LOCUST_BOARD or init ID) uses the remote.
+After login, naming a board (--board, LOCUST_BOARD, init ID or reset ID) uses the remote.
 --remote uses it for any command, and --local, --dir or LOCUST_DIR keeps boards local.
 --url URL (or --remote URL, or LOCUST_URL) picks a Worker directly and ignores --dir.
 Other processes can see --token in the argument list. Prefer --token-stdin or LOCUST_TOKEN.
 
 Commands:
   init    [ID | --board ID] [--title TEXT] [--base SHA]
+  reset   [ID | --board ID] [--title TEXT] [--base SHA]
+          Delete the board's messages, peers, cursors and claims. Keeps its title and base
+  boards  [--dir DIR] [--json]
+          List the local boards
   sync    <handle> [--model M] [--role R] [--branch NAME] [--commit SHA]
           [--peek] [--include-superseded]
   post    <channel> <message> --from <handle> [--kind post|finding|review|blocker|claim|decision]
@@ -102,7 +107,7 @@ fn takes_value(flag_name: str) -> bool {
         || flag_name == "--commit" || flag_name == "--summary" || flag_name == "--seen-seq"
         || flag_name == "--branch" || flag_name == "--peer" || flag_name == "--out"
         || flag_name == "--supersedes" || flag_name == "--reply-to"
-        || flag_name == "--url" || flag_name == "--token"
+        || flag_name == "--url" || flag_name == "--token" || flag_name == "--as"
 }
 
 /// `--remote` is a plain flag unless a URL follows it.
@@ -115,6 +120,16 @@ fn is_switch(flag_name: str) -> bool {
     flag_name == "--json" || flag_name == "--peek" || flag_name == "--release"
         || flag_name == "--include-superseded" || flag_name == "--local" || flag_name == "--remote"
         || flag_name == "--token-stdin" || flag_name == "--no-verify" || flag_name == "--show-token"
+}
+
+fn takes_handle(cmd: str) -> bool {
+    cmd == "sync" || cmd == "ready" || cmd == "join" || cmd == "inbox"
+}
+
+/// Commands that read or write a board someone is already using, unlike `init` and `reset`.
+fn uses_board(cmd: str) -> bool {
+    takes_handle(cmd) || cmd == "status" || cmd == "merge-table" || cmd == "read"
+        || cmd == "post" || cmd == "dm" || cmd == "claim" || cmd == "ack"
 }
 
 fn opt_value(args: Vec<str>, long: str) -> Option<str> {
@@ -151,10 +166,16 @@ fn opt_seq(args: Vec<str>, long: str) -> Option<u64> fails { ArgError } {
     .None
 }
 
-fn handle_operand(pos: Vec<str>, usage: str) -> str fails { ArgError } {
-    if pos.is_empty() { fail ArgError { message: "usage: $usage" } }
-    if !is_valid_id(pos[0]) { fail ArgError { message: "invalid handle '${pos[0]}'" } }
-    pos[0].clone()
+/// The handle comes from the positional argument or `--as`.
+fn handle_operand(args: Vec<str>, pos: Vec<str>, usage: str) -> str fails { ArgError } {
+    let named = opt_value(args, "--as")
+    if pos.is_empty() && named.is_none() { fail ArgError { message: "usage: $usage" } }
+    let handle = named ?? pos[0].clone()
+    if !pos.is_empty() && pos[0] != handle {
+        fail ArgError { message: "conflicting handles '${pos[0]}' and --as '$handle'" }
+    }
+    if !is_valid_id(handle) { fail ArgError { message: "invalid handle '$handle'" } }
+    handle
 }
 
 fn from_flag(args: Vec<str>, cmd: str) -> str fails { ArgError } {
@@ -256,7 +277,7 @@ fn revision_tags(branch: Option<str>, commit: Option<str>) -> str {
 
 fn cmd_sync(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, remote: Option<Remote>, json_mode: bool) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, RemoteError, ArgError } {
-    let handle = handle_operand(pos, "locust sync <handle> [--model M] [--role R] [--branch NAME] [--commit SHA] [--peek] [--include-superseded]")?
+    let handle = handle_operand(args, pos, "locust sync <handle> [--model M] [--role R] [--branch NAME] [--commit SHA] [--peek] [--include-superseded]")?
     let patch = AgentPatch {
         model: opt_value(args, "--model"),
         role: opt_value(args, "--role"),
@@ -342,7 +363,7 @@ fn cmd_ack(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, remote: 
 
 fn cmd_ready(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, remote: Option<Remote>, json_mode: bool) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, RemoteError, ArgError } {
-    let handle = handle_operand(pos, "locust ready <handle> --seen-seq SEQ [--branch NAME] [--commit SHA] [--summary TEXT]")?
+    let handle = handle_operand(args, pos, "locust ready <handle> --seen-seq SEQ [--branch NAME] [--commit SHA] [--summary TEXT]")?
     let .Some(seen_seq) = opt_seq(args, "--seen-seq")? else {
         fail ArgError { message: "ready: --seen-seq SEQ is required" }
     }
@@ -371,6 +392,38 @@ fn cmd_ready(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, remote
     out.push(message_lines("FYI", res.fyi))
     std.sys.Stdio.write_out(out)?
     exit_code
+}
+
+fn reason_lines(reasons: Vec<str>) -> str {
+    let out = ""
+    for reason in reasons { out.push("  - $reason\n") }
+    out
+}
+
+/// For commands that only read the local store. `--local` overrides a remote option.
+fn refuse_remote(args: Vec<str>, message: str) fails { ArgError } {
+    let asks_remote = has_flag(args, "--url") || has_flag(args, "--remote") || opt_value(args, "--url").is_some() || opt_value(args, "--remote").is_some()
+    if asks_remote && !has_flag(args, "--local") { fail ArgError { message: message.clone() } }
+}
+
+fn cmd_boards(root_dir: str, json_mode: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let boards = store_boards(root_dir)?
+    if json_mode {
+        std.sys.Stdio.write_out("${pretty_json(std.json.encode(boards))}\n")?
+        return 0
+    }
+    if boards.is_empty() {
+        std.sys.Stdio.write_out("(no boards in $root_dir)\n")?
+        return 0
+    }
+    let out = ""
+    for b in boards {
+        let base = if b.base_commit is .Some(sha) { " base=$sha" } else { "" }
+        out.push("${b.id} (${b.title})$base last_seq=${b.last_seq} peers=${b.peer_count} converged=${b.converged} blocking=${b.blocking_count}\n")
+    }
+    std.sys.Stdio.write_out(out)?
+    0
 }
 
 fn cmd_export_trace(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str) -> u8
@@ -428,32 +481,37 @@ fn dispatch(args: Vec<str>) -> u8
     let root_dir = resolve_dir(args)
     let pos = positionals(args)
     let json_mode = has_flag(args, "--json")
+    if opt_value(args, "--as").is_some() && !takes_handle(cmd) {
+        fail ArgError { message: "$cmd: --as only applies to sync, ready, join and inbox" }
+    }
     if cmd == "login" { return cmd_login(args, pos, json_mode)? }
-    if (cmd == "status" || cmd == "merge-table" || cmd == "mcp") && !pos.is_empty() {
-        fail ArgError { message: "$cmd: use --board ID instead of a positional argument" }
+    if (cmd == "status" || cmd == "merge-table" || cmd == "mcp" || cmd == "boards") && !pos.is_empty() {
+        fail ArgError { message: if cmd == "boards" { "usage: locust boards [--dir DIR] [--json]" } else { "$cmd: use --board ID instead of a positional argument" } }
     }
     if cmd != "claim" && cmd != "post" && cmd != "dm" && pos.len() > 1 {
         fail ArgError { message: "$cmd: unexpected extra argument" }
     }
     if cmd == "remote" { return cmd_remote(args, pos, json_mode)? }
-    if cmd == "init" && !pos.is_empty() && opt_value(args, "--board").is_some() {
-        fail ArgError { message: "init: provide ID or --board ID only once" }
+    if cmd == "boards" {
+        refuse_remote(args, "boards: listing remote boards is not supported; a Worker only opens a board by its ID, so pass --board ID to status")?
+        return cmd_boards(root_dir, json_mode)?
     }
-    let board_id = if cmd == "init" && !pos.is_empty() { pos[0].clone() } else { resolve_board(args) }
+    let names_board = (cmd == "init" || cmd == "reset") && !pos.is_empty()
+    if names_board && opt_value(args, "--board").is_some() {
+        fail ArgError { message: "$cmd: provide ID or --board ID only once" }
+    }
+    let board_id = if names_board { pos[0].clone() } else { resolve_board(args) }
     if !is_valid_id(board_id) {
         std.sys.Stdio.eprintln("locust: invalid board id '$board_id' (use 1–64 ASCII letters, digits, _ or -)")
         return 2
     }
 
     if cmd == "export-trace" {
-        let asks_remote = has_flag(args, "--url") || has_flag(args, "--remote") || opt_value(args, "--url").is_some() || opt_value(args, "--remote").is_some()
-        if asks_remote && !has_flag(args, "--local") {
-            fail ArgError { message: "export-trace is only supported on local boards" }
-        }
+        refuse_remote(args, "export-trace is only supported on local boards")?
         return cmd_export_trace(args, pos, root_dir, board_id)?
     }
 
-    let board_named = (cmd == "init" && !pos.is_empty())
+    let board_named = names_board
         || first_non_empty([opt_value(args, "--board"), std.sys.Env.var("LOCUST_BOARD")]).is_some()
     let remote = resolve_remote(args, board_id, board_named)?
 
@@ -461,38 +519,37 @@ fn dispatch(args: Vec<str>) -> u8
         return run_mcp(root_dir, board_id, remote)?
     }
 
+    let implicit_board = !board_named && remote.is_none() && !has_flag(args, "--local")
+        && first_non_empty([opt_value(args, "--dir"), std.sys.Env.var("LOCUST_DIR"), std.sys.Env.var("LOCUST_REMOTE")]).is_none()
+    if implicit_board && uses_board(cmd) {
+        hint_default_board(root_dir, board_id)?
+    }
+
     if cmd == "sync" { return cmd_sync(args, pos, root_dir, board_id, remote, json_mode)? }
     if cmd == "claim" { return cmd_claim(args, pos, root_dir, board_id, remote, json_mode)? }
     if cmd == "ack" { return cmd_ack(args, pos, root_dir, board_id, remote, json_mode)? }
     if cmd == "ready" { return cmd_ready(args, pos, root_dir, board_id, remote, json_mode)? }
 
-    if cmd == "init" {
+    if cmd == "init" || cmd == "reset" {
         let title = opt_value(args, "--title")
         let base_commit = opt_value(args, "--base")
+        let resets = cmd == "reset"
         let board = if remote is .Some(target) {
-            remote_init(target, title, base_commit)?
+            if resets { remote_reset(target, title, base_commit)? } else { remote_init(target, title, base_commit)? }
         } else {
-            store_init(root_dir, board_id, title, base_commit)?
+            if resets { store_reset(root_dir, board_id, title, base_commit)? } else { store_init(root_dir, board_id, title, base_commit)? }
         }
         if json_mode {
             std.sys.Stdio.write_out("${pretty_json(std.json.encode(board))}\n")?
         } else {
             let base = if board.base_commit is .Some(sha) { " at base $sha" } else { "" }
-            std.sys.Stdio.write_out("Initialized board '${board.id}' (${board.title})$base\n")?
+            std.sys.Stdio.write_out("${if resets { "Reset" } else { "Initialized" }} board '${board.id}' (${board.title})$base\n")?
         }
         return 0
     }
 
     if cmd == "join" {
-        if pos.is_empty() {
-            std.sys.Stdio.eprintln("usage: locust join <handle> [--board ID] [--model M] [--role R] [--branch NAME] [--commit SHA]")
-            return 2
-        }
-        let handle = pos[0].clone()
-        if !is_valid_id(handle) {
-            std.sys.Stdio.eprintln("locust: invalid handle '$handle'")
-            return 2
-        }
+        let handle = handle_operand(args, pos, "locust join <handle> [--board ID] [--model M] [--role R] [--branch NAME] [--commit SHA]")?
         let patch = AgentPatch {
             model: .Some(opt_value(args, "--model") ?? "unknown"),
             role: .Some(opt_value(args, "--role") ?? "peer"),
@@ -593,11 +650,7 @@ fn dispatch(args: Vec<str>) -> u8
     }
 
     if cmd == "inbox" {
-        if pos.is_empty() {
-            std.sys.Stdio.eprintln("usage: locust inbox <handle> [--board ID] [--peek]")
-            return 2
-        }
-        let handle = handle_operand(pos, "locust inbox <handle> [--peek]")?
+        let handle = handle_operand(args, pos, "locust inbox <handle> [--board ID] [--peek]")?
         let peek = has_flag(args, "--peek")
         let res = if remote is .Some(target) {
             remote_inbox(target, handle, peek)?
@@ -632,6 +685,8 @@ fn dispatch(args: Vec<str>) -> u8
         if json_mode {
             std.sys.Stdio.write_out("[${std.text.join(rows, ",")}]\n")?
         } else {
+            let verdict = if st.converged { "Converged: true\n" } else { "NOT CONVERGED — blocking reasons:\n${reason_lines(st.blocking_reasons)}" }
+            std.sys.Stdio.write_out("$verdict\n")?
             std.sys.Stdio.write_out("peer | branch | commit | summary\n")?
             for row in rows { std.sys.Stdio.write_out("$row\n")? }
         }
@@ -646,10 +701,13 @@ fn dispatch(args: Vec<str>) -> u8
             let base = if st.base_commit is .Some(sha) { " base=$sha" } else { "" }
             let out = "Board: ${st.board.id} (${st.board.title})$base\n"
             out.push("Converged: ${st.converged}\n")
+            if !st.converged {
+                out.push("Blocking convergence (${st.blocking_reasons.len()}):\n${reason_lines(st.blocking_reasons)}")
+            }
             out.push("Messages: ${st.message_count} (posts=${st.post_count}, dms=${st.dm_count}, last_seq=${st.last_seq})\n")
             out.push("Roster (${st.agents.len()}):\n")
             for a in st.agents {
-                out.push("  - ${a.handle} [${a.role} / ${a.model}] status=${a.status} cursor=${a.last_seq} unread=${a.unread_count} action_required=${a.unread_action_required} open_reviews=${a.open_review_count}${revision_tags(a.branch, a.commit)}\n")
+                out.push("  - ${a.handle} [${a.role} / ${a.model}] status=${a.status} cursor=${a.last_seq} blocking=${a.unread_action_required} fyi=${a.unread_fyi} open_reviews=${a.open_review_count}${revision_tags(a.branch, a.commit)}\n")
                 if a.summary is .Some(text) { out.push("      $text\n") }
             }
             if !st.claims.is_empty() {

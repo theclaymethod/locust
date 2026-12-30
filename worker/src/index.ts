@@ -31,6 +31,7 @@ type Route = { method: "GET" | "POST"; run: (board: Operations, args: Args) => P
 
 const ROUTES = new Map<string, Route>([
   ["init", { method: "POST", run: (board, args) => board.init(args) }],
+  ["reset", { method: "POST", run: (board, args) => board.reset(args) }],
   ["join", { method: "POST", run: (board, args) => board.join(args) }],
   ["sync", { method: "POST", run: (board, args) => board.sync(args) }],
   ["send", { method: "POST", run: (board, args) => board.send({ ...args, kind: args.kind ?? "post" }) }],
@@ -61,7 +62,7 @@ async function isAuthorized(request: Request, env: Env): Promise<boolean> {
   return crypto.subtle.timingSafeEqual(actual, expected);
 }
 
-/** An empty body is allowed, since `init` needs no fields. */
+/** An empty body is allowed, since `init` and `reset` need no fields. */
 async function bodyArgs(request: Request): Promise<Args> {
   const bytes = await request.arrayBuffer();
   let text: string;

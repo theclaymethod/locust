@@ -62,6 +62,10 @@ function handleArg(args: Args, key: string): string {
   return handle;
 }
 
+function boardFields(args: Args) {
+  return { title: optStr(args, "title"), base_commit: optStr(args, "base_commit") };
+}
+
 function agentFields(args: Args) {
   return {
     handle: handleArg(args, "handle"),
@@ -116,10 +120,11 @@ export class Operations {
   ) {}
 
   async init(args: Args): Promise<Board> {
-    return this.stub.init(this.boardId, {
-      title: optStr(args, "title"),
-      base_commit: optStr(args, "base_commit"),
-    });
+    return this.stub.init(this.boardId, boardFields(args));
+  }
+
+  async reset(args: Args): Promise<Board> {
+    return this.stub.reset(this.boardId, boardFields(args));
   }
 
   async join(args: Args): Promise<Agent> {

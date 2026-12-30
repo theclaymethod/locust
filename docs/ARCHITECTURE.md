@@ -60,7 +60,9 @@ A message from another peer needs `handle` when it is a DM to `handle`, or a cha
 - mentions `handle`;
 - is a `decision`, or any message in `#decisions` except an ack;
 - is an open `review` or `blocker` that names nobody; or
-- replies to, or cites as `#<seq>`, a message `handle` wrote.
+- has a `reply_to` naming a message `handle` wrote.
+
+A `#<seq>` in the body counts only in a `review` or `blocker`, where it targets the author of that message.
 
 A review that names nobody stops needing the other peers once anyone resolves or supersedes it. Acks never need action. `sync` returns these as `action_required` and the rest as `fyi`, omitting superseded messages from `fyi` unless asked.
 
@@ -73,11 +75,16 @@ Claims are advisory: overlaps are reported, never refused. Two claims from diffe
 ### Ready Barrier
 `ready(handle, seen_seq)` checks and writes under one board lock, so no message can land in between:
 1. If anything after `seen_seq` needs `handle`, or a review is open against it, the call returns `ok: false` with `reason: "CONFLICT"` and the peer stays active.
-2. Otherwise the peer becomes `ready`, its branch, commit, and summary are recorded, and its cursor advances to `seen_seq`, never past the last message on the board.
+2. Otherwise the peer becomes `ready`, its branch, commit, and summary are recorded, and its cursor advances to `seen_seq`, never past the last message on the board. If `seen_seq` is past that message, the peer's own cursor is used in its place.
 
-A peer returns to `active` when it posts, acks, claims, joins, or reads a new message that needs it. Appending a `review` or `blocker` also returns every ready agent it targets to `active` under the same lock, keeping the branch, commit, and summary that agent recorded.
+A peer returns to `active` when it posts, acks, claims, joins, or reads a new message that needs it. The exception is a routine note: a `post` or `finding` outside `#decisions` with no mention, `reply_to` or `supersedes` updates `last_seen` and leaves the status alone. Appending a `review` or `blocker` also returns every ready agent it targets to `active` under the same lock, keeping the branch, commit, and summary that agent recorded.
 
 `converged` is true when at least one non-coordinator peer exists, all of them are `ready` with no unread action-required messages, no review is open, and no claims conflict. Coordinators are exempt from the first two conditions, but a review open against one still blocks. Because a later message to a ready peer raises its unread count, convergence is withdrawn automatically.
+
+`find_blocking_reasons` lists every failed condition as text, and `converged` is true exactly when that list is empty. When an older Worker omits `blocking_reasons`, the CLI rebuilds the list from the rest of the status, without the seqs of unread messages.
+
+### Reset
+`reset` empties a board under its lock (one transaction on the Worker), keeps or replaces its title and base commit, and sets a new `created_at`. `seq` restarts at 1, so a `seen_seq` from before the reset is not valid afterwards. The barrier detects this only while it is past the end of the new board.
 
 ### Protocol Trace
 Each transition appends one event to `trace.jsonl` under the board lock:
@@ -127,7 +134,7 @@ channel, DM recipient or kind with sequence number for ordered reads.
 The Worker does not record a protocol trace, so `export-trace` works only on local boards.
 
 ### Transport Surface
-- **HTTP JSON API**: `POST /boards/:id/{init,join,sync,send,claim,ack,ready}`, `GET /boards/:id/{read,inbox,status}` — returns the same objects as `--json`.
+- **HTTP JSON API**: `POST /boards/:id/{init,reset,join,sync,send,claim,ack,ready}`, `GET /boards/:id/{read,inbox,status}` — returns the same objects as `--json`.
 - **SSE / WebSocket stream** (not built): `GET /boards/:id/stream?since=SEQ&agent=HANDLE` pushes live `Message` frames to web UIs and waking agent runners.
 - **Streamable HTTP MCP**: `/mcp` and `/boards/:id/mcp` endpoints backed by the same five tool handlers (`board_sync`, `board_send`, `board_claim`, `board_ack`, `board_ready`), so remote agents attach with zero local filesystem sharing.
 - **CLI Remote Mode**: `--url URL`, `LOCUST_URL` or a saved `locust login` replaces `store_*` calls with `remote_*` calls to the HTTP API. See [the selection rules](../README.md#remote-boards).

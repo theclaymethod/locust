@@ -165,6 +165,7 @@ export type AgentStatus = {
   commit: string | null;
   summary: string | null;
   unread_action_required: number;
+  unread_fyi: number;
   open_review_count: number;
 };
 
@@ -182,8 +183,10 @@ export type BoardStatus = {
   claims: Claim[];
   claim_conflicts: ClaimConflict[];
   converged: boolean;
+  blocking_reasons: string[];
 };
 
+const MAX_LISTED_MESSAGES = 5;
 const REVIEW_KINDS = ["review", "blocker"];
 /** Kinds a channel post may carry. `dm` needs a recipient and `ack` needs a target seq. */
 const CHANNEL_KINDS = ["post", "finding", "decision", "claim", ...REVIEW_KINDS];
@@ -256,9 +259,15 @@ export function annotateMessages(messages: readonly Message[]): Log {
   };
 }
 
-/** True when `msg` replies to, or cites as `#<seq>`, a message written by `handle`. */
-function respondsTo(msg: Message, handle: string, log: Log): boolean {
-  if (msg.reply_to !== null && log.authors.get(msg.reply_to) === handle) return true;
+function repliesTo(msg: Message, handle: string, log: Log): boolean {
+  return msg.reply_to !== null && log.authors.get(msg.reply_to) === handle;
+}
+
+/**
+ * True when the body of `msg` mentions, as `#<seq>`, a message written by `handle`. Only
+ * reviews act on this: people cite seqs in routine notes without asking for anything.
+ */
+function cites(msg: Message, handle: string, log: Log): boolean {
   return extractSeqRefs(msg.body).some((seq) => log.authors.get(seq) === handle);
 }
 
@@ -271,11 +280,23 @@ export function reviewTargets(msg: Message, handle: string, log: Log): boolean {
   if (msg.dm_to !== null) return msg.dm_to === handle;
   if (msg.mentions.includes(handle)) return true;
   if (msg.mentions.length === 0 && msg.reply_to === null) return true;
-  return respondsTo(msg, handle, log);
+  return repliesTo(msg, handle, log) || cites(msg, handle, log);
 }
 
 export function isDecision(msg: Message): boolean {
   return msg.kind === "decision" || normalizeChannel(msg.channel) === "decisions";
+}
+
+/** True for a channel note that asks nothing of anyone, so a `ready` sender can stay ready. */
+export function isRoutineNote(msg: Message): boolean {
+  return (
+    (msg.kind === "post" || msg.kind === "finding") &&
+    msg.dm_to === null &&
+    !isDecision(msg) &&
+    msg.mentions.length === 0 &&
+    msg.supersedes === null &&
+    msg.reply_to === null
+  );
 }
 
 function isOpenReview(msg: Message): boolean {
@@ -291,7 +312,7 @@ export function isActionRequiredFor(msg: Message, handle: string, log: Log): boo
   if (msg.from === handle || msg.kind === "ack") return false;
   if (msg.dm_to !== null) return msg.dm_to === handle;
   if (msg.mentions.includes(handle) || isDecision(msg)) return true;
-  return (isOpenReview(msg) && reviewTargets(msg, handle, log)) || respondsTo(msg, handle, log);
+  return (isOpenReview(msg) && reviewTargets(msg, handle, log)) || repliesTo(msg, handle, log);
 }
 
 export function openReviewsFor(log: Log, handle: string): Message[] {
@@ -321,15 +342,48 @@ export function isCoordinator(role: string): boolean {
   return asciiLower(role.trim()) === "coordinator";
 }
 
+function messagePlace(msg: Message): string {
+  return msg.dm_to === null ? `#${msg.channel}` : `dm->${msg.dm_to}`;
+}
+
+function unreadReason(handle: string, messages: readonly Message[]): string {
+  const labels = messages
+    .slice(0, MAX_LISTED_MESSAGES)
+    .map((msg) => `#${msg.seq} ${messagePlace(msg)} [${msg.kind}]`);
+  if (messages.length > MAX_LISTED_MESSAGES) labels.push("...");
+  const noun = messages.length === 1 ? "message" : "messages";
+  return `${handle}: ${messages.length} unread blocking ${noun} (${labels.join(", ")})`;
+}
+
 /**
- * True when every non-coordinator peer is ready with nothing unread that needs it, and no
- * review or claim conflict is open. A coordinator blocks only while a review is open against it.
+ * Lists everything that stops the board from converging; the board has converged when the list
+ * is empty. Every non-coordinator peer must be ready with nothing unread that needs it, and no
+ * review or claim conflict may be open. `unreadBlocking` maps a handle to those unread messages.
  */
-function isConverged(roster: AgentStatus[], openReviews: Message[], conflicts: ClaimConflict[]): boolean {
-  if (openReviews.length > 0 || conflicts.length > 0) return false;
-  if (roster.some((agent) => agent.open_review_count > 0)) return false;
+function findBlockingReasons(
+  roster: readonly AgentStatus[],
+  unreadBlocking: ReadonlyMap<string, Message[]>,
+  openReviews: readonly Message[],
+  conflicts: readonly ClaimConflict[],
+): string[] {
+  const reasons: string[] = [];
   const peers = roster.filter((agent) => !isCoordinator(agent.role));
-  return peers.length > 0 && peers.every((peer) => peer.status === "ready" && peer.unread_action_required === 0);
+  if (peers.length === 0) reasons.push("no non-coordinator peers have joined");
+  for (const { handle, status } of peers) {
+    if (status !== "ready") reasons.push(`${handle}: status is ${status} (not ready)`);
+    const messages = unreadBlocking.get(handle) ?? [];
+    if (messages.length > 0) reasons.push(unreadReason(handle, messages));
+  }
+  for (const msg of openReviews) {
+    reasons.push(`open ${msg.kind} #${msg.seq} (${messagePlace(msg)} from ${msg.from})`);
+  }
+  for (const { path, holders } of conflicts) reasons.push(`claim conflict on ${path} (${holders.join(", ")})`);
+  for (const { handle, role, open_review_count } of roster) {
+    if (isCoordinator(role) && open_review_count > 0) {
+      reasons.push(`coordinator ${handle}: ${open_review_count} open review(s)`);
+    }
+  }
+  return reasons;
 }
 
 /**
@@ -343,9 +397,12 @@ export function isVisibleToInbox(msg: Message, handle: string, since: number): b
 
 export function buildStatus(board: Board, agents: Agent[], cursors: Cursors, log: Log, claims: Claim[]): BoardStatus {
   const { messages } = log;
+  const unreadBlocking = new Map<string, Message[]>();
   const roster = agents.map((agent): AgentStatus => {
     const cursor = cursors.get(agent.handle) ?? 0;
     const unread = messages.filter((msg) => isVisibleToInbox(msg, agent.handle, cursor));
+    const blocking = unread.filter((msg) => isActionRequiredFor(msg, agent.handle, log));
+    unreadBlocking.set(agent.handle, blocking);
     return {
       handle: agent.handle,
       model: agent.model,
@@ -357,13 +414,15 @@ export function buildStatus(board: Board, agents: Agent[], cursors: Cursors, log
       branch: agent.branch,
       commit: agent.commit,
       summary: agent.summary,
-      unread_action_required: unread.filter((msg) => isActionRequiredFor(msg, agent.handle, log)).length,
+      unread_action_required: blocking.length,
+      unread_fyi: unread.length - blocking.length,
       open_review_count: openReviewsFor(log, agent.handle).length,
     };
   });
   const dmCount = messages.filter((msg) => msg.dm_to !== null).length;
   const openReviews = messages.filter(isOpenReview);
   const conflicts = findClaimConflicts(claims);
+  const blockingReasons = findBlockingReasons(roster, unreadBlocking, openReviews, conflicts);
   return {
     board,
     message_count: messages.length,
@@ -377,7 +436,8 @@ export function buildStatus(board: Board, agents: Agent[], cursors: Cursors, log
     open_reviews: openReviews,
     claims,
     claim_conflicts: conflicts,
-    converged: isConverged(roster, openReviews, conflicts),
+    converged: blockingReasons.length === 0,
+    blocking_reasons: blockingReasons,
   };
 }
 

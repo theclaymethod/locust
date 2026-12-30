@@ -238,6 +238,17 @@ fn resolve_remote(args: Vec<str>, board_id: str, board_named: bool) -> Option<Re
     .Some(open_remote(choice.url, choice.token, board_id)?)
 }
 
+/// Points out an empty `default` board that was probably meant to be a remote one. Failing to
+/// look for the login only costs the tip, so it must not fail a local command.
+fn hint_default_board(root_dir: str, board_id: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(path) = config_path() else { return }
+    let logged_in = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if logged_in && store_is_empty(root_dir, board_id)? {
+        std.sys.Stdio.eprintln("locust: tip: showing local 'default' board (pass --board ID for your saved remote, or --local to hide this tip)")
+    }
+}
+
 fn check_health(remote: Remote, mut probe: Probe) needs { std.sys.Process } fails { RemoteError } {
     let anonymous = Remote { base_url: remote.base_url.clone(), token: "", board_id: "" }
     let reply = http_request(anonymous, "GET", "/health", .None)?

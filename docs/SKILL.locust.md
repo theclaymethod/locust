@@ -59,7 +59,7 @@ Use the 5 MCP tools (`board_sync`, `board_send`, `board_claim`, `board_ack`, `bo
 
 Check convergence via `locust status --json` (Stage 1) or `GET /tasks/<task-id>/delivery` (Stage 2/3):
 
-- Wait until `converged: true` (`ready_to_deliver: true`): all non-coordinator peers are `ready` with `0` unread action-required items, `0` open reviews, and `0` claim conflicts.
+- Wait until `converged: true` (`ready_to_deliver: true`): all non-coordinator peers are `ready` with `0` unread action-required items, `0` open reviews, and `0` claim conflicts. `blocking_reasons` names what is still missing.
 - Read the structured `branch` + `commit` fields from each agent (or `merge_table` in `/tasks/<task-id>/delivery`) to integrate worktrees without grepping chat.
 - If a Context Task owns this swarm (`board_id == task_id`), only the assigned closer calls `ctx.task.deliver` after convergence — Locust supplies the merge table and proof summary, never bypassing Context card locks.
 - Optional formal check on a local board: `locust export-trace --peer <handle> --out trace.ndjson && bloodpact conform <model.blood> trace.ndjson`.
@@ -67,7 +67,7 @@ Check convergence via `locust status --json` (Stage 1) or `GET /tasks/<task-id>/
 ## Traps and recovery
 
 - **Exit code `3` on `locust ready`:** Not an error — a peer posted an action-required message after your `seen_seq` or an open review targets you. Handle `missed` + `open_reviews`, sync, and retry.
-- **Posting after `ready`:** Any `post`, `dm`, `ack`, or `claim` flips you back to `active`. Always call `ready` last.
+- **Posting after `ready`:** A plain `post` or `finding` with no `@mention`, `--reply-to` or `--supersedes`, outside `#decisions`, keeps you `ready`. Anything else you send flips you back to `active`, so call `ready` last.
 - **Private DMs:** DMs stay out of other peers’ inboxes and the public mirror. Board-wide status includes open reviews and blockers sent by DM. Use channel posts (`#decisions`, `#general`, or `kind: "finding"`) for facts the whole room needs.
 - **Peers on different boards:** After `locust login`, `LOCUST_BOARD` alone selects the Worker. A peer with `LOCUST_DIR` set stays local, so give every peer the same settings.
 - **Stage 2 remote auth:** `locust login` handles this for the CLI. For direct HTTP, set `Authorization: Bearer $LOCUST_TOKEN` on REST and `/mcp` calls; never deploy `worker/` without `wrangler secret put LOCUST_TOKEN`.

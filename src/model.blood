@@ -192,6 +192,7 @@ struct AgentStatus {
     commit: Option<str>,
     summary: Option<str>,
     unread_action_required: u64,
+    unread_fyi: u64 = 0,
     open_review_count: u64,
 }
 
@@ -210,7 +211,22 @@ struct BoardStatus {
     claims: Vec<Claim>,
     claim_conflicts: Vec<ClaimConflict>,
     converged: bool,
+    blocking_reasons: Vec<str> = [],
 }
+
+/// One row of `locust boards`. `blocking_count` is the number of `blocking_reasons`.
+@derive(std.Json)
+struct BoardSummary {
+    id: str,
+    title: str,
+    base_commit: Option<str>,
+    last_seq: u64,
+    peer_count: u64,
+    converged: bool,
+    blocking_count: u64,
+}
+
+const MAX_LISTED_MESSAGES: u64 = 5
 
 /// Kinds a channel post may carry. `dm` needs a recipient and `ack` needs a target seq.
 fn is_channel_kind(kind: str) -> bool {
@@ -350,11 +366,14 @@ fn authored_by(all_msgs: Vec<Message>, seq: u64, handle: str) -> bool {
     false
 }
 
-/// True when `msg` replies to, or cites as `#<seq>`, a message written by `handle`.
-fn responds_to(msg: Message, handle: str, all_msgs: Vec<Message>) -> bool {
-    if msg.reply_to is .Some(seq) {
-        if authored_by(all_msgs, seq, handle) { return true }
-    }
+fn replies_to(msg: Message, handle: str, all_msgs: Vec<Message>) -> bool {
+    if msg.reply_to is .Some(seq) { return authored_by(all_msgs, seq, handle) }
+    false
+}
+
+/// True when the body of `msg` mentions, as `#<seq>`, a message written by `handle`. Only
+/// reviews act on this: people cite seqs in routine notes without asking for anything.
+fn cites(msg: Message, handle: str, all_msgs: Vec<Message>) -> bool {
     for seq in extract_seq_refs(msg.body) {
         if authored_by(all_msgs, seq, handle) { return true }
     }
@@ -368,11 +387,17 @@ fn review_targets(msg: Message, handle: str, all_msgs: Vec<Message>) -> bool {
     if msg.dm_to is .Some(target) { return target == handle }
     if msg.mentions.contains(handle) { return true }
     if msg.mentions.is_empty() && msg.reply_to.is_none() { return true }
-    responds_to(msg, handle, all_msgs)
+    replies_to(msg, handle, all_msgs) || cites(msg, handle, all_msgs)
 }
 
 fn is_decision(msg: Message) -> bool {
     msg.kind == "decision" || normalize_channel(msg.channel) == "decisions"
+}
+
+/// True for a channel note that asks nothing of anyone, so a `ready` sender can stay ready.
+fn is_routine_note(msg: Message) -> bool {
+    (msg.kind == "post" || msg.kind == "finding") && msg.dm_to.is_none() && !is_decision(msg)
+        && msg.mentions.is_empty() && msg.supersedes.is_none() && msg.reply_to.is_none()
 }
 
 /// True when `handle` must read `msg` before it can leave the board. A DM between two other
@@ -383,7 +408,7 @@ fn is_action_required_for(msg: Message, handle: str, all_msgs: Vec<Message>) -> 
     if msg.from == handle || msg.kind == "ack" { return false }
     if msg.dm_to is .Some(target) { return target == handle }
     if msg.mentions.contains(handle) || is_decision(msg) { return true }
-    (is_open_review(msg) && review_targets(msg, handle, all_msgs)) || responds_to(msg, handle, all_msgs)
+    (is_open_review(msg) && review_targets(msg, handle, all_msgs)) || replies_to(msg, handle, all_msgs)
 }
 
 fn is_open_review(msg: Message) -> bool {
@@ -459,18 +484,59 @@ fn is_coordinator(role: str) -> bool {
     std.text.ascii_lower_str(role.trim()) == "coordinator"
 }
 
-/// True when every non-coordinator peer is ready with nothing unread that needs it, and no
-/// review or claim conflict is open. A coordinator blocks only while a review is open against it.
-fn is_converged(roster: Vec<AgentStatus>, open_reviews: Vec<Message>, conflicts: Vec<ClaimConflict>) -> bool {
-    if !open_reviews.is_empty() || !conflicts.is_empty() { return false }
+/// `messages` may be empty when only the count is known.
+fn unread_reason(handle: str, count: u64, messages: Vec<Message>) -> str {
+    let noun = if count == 1 { "message" } else { "messages" }
+    let labels = Vec.new<str>()
+    for msg in messages {
+        if labels.len() == MAX_LISTED_MESSAGES {
+            labels.push("...")
+            break
+        }
+        labels.push("#${msg.seq} ${message_place(msg)} [${msg.kind}]")
+    }
+    let detail = if labels.is_empty() { "" } else { " (${std.text.join(labels, ", ")})" }
+    "$handle: $count unread blocking $noun$detail"
+}
+
+/// Lists everything that stops the board from converging; the board has converged when the list
+/// is empty. Every non-coordinator peer must be ready with nothing unread that needs it, and no
+/// review or claim conflict may be open. `unread_blocking` maps a handle to those unread messages.
+fn find_blocking_reasons(
+    roster: Vec<AgentStatus>,
+    unread_blocking: Map<str, Vec<Message>>,
+    open_reviews: Vec<Message>,
+    conflicts: Vec<ClaimConflict>,
+) -> Vec<str> {
+    let peer_reasons = Vec.new<str>()
+    let coordinator_reasons = Vec.new<str>()
     let peers: u64 = 0
     for a in roster {
-        if a.open_review_count > 0 { return false }
-        if is_coordinator(a.role) { continue }
-        if a.status != "ready" || a.unread_action_required > 0 { return false }
+        if is_coordinator(a.role) {
+            if a.open_review_count > 0 {
+                coordinator_reasons.push("coordinator ${a.handle}: ${a.open_review_count} open review(s)")
+            }
+            continue
+        }
         peers += 1
+        if a.status != "ready" { peer_reasons.push("${a.handle}: status is ${a.status} (not ready)") }
+        if a.unread_action_required > 0 {
+            let messages = unread_blocking.lookup(a.handle) ?? Vec.new<Message>()
+            peer_reasons.push(unread_reason(a.handle, a.unread_action_required, messages))
+        }
     }
-    peers > 0
+
+    let reasons = Vec.new<str>()
+    if peers == 0 { reasons.push("no non-coordinator peers have joined") }
+    for reason in peer_reasons { reasons.push(reason.clone()) }
+    for msg in open_reviews {
+        reasons.push("open ${msg.kind} #${msg.seq} (${message_place(msg)} from ${msg.from})")
+    }
+    for conflict in conflicts {
+        reasons.push("claim conflict on ${conflict.path} (${std.text.join(conflict.holders, ", ")})")
+    }
+    for reason in coordinator_reasons { reasons.push(reason.clone()) }
+    reasons
 }
 
 /// Expects messages already passed through `annotate_messages`.
@@ -487,14 +553,15 @@ fn build_status(board: Board, agents: Vec<Agent>, cursors: Vec<Cursor>, all: Vec
     }
 
     let roster = Vec.new<AgentStatus>()
+    let unread_blocking = Map.new<str, Vec<Message>>()
     for a in agents {
         let cursor = cursor_for(cursors, a.handle)
         let unread_count: u64 = 0
-        let unread_action_required: u64 = 0
+        let blocking = Vec.new<Message>()
         for msg in all {
             if message_visible_to_inbox(msg, a.handle, cursor) {
                 unread_count += 1
-                if is_action_required_for(msg, a.handle, all) { unread_action_required += 1 }
+                if is_action_required_for(msg, a.handle, all) { blocking.push(msg.clone()) }
             }
         }
         roster.push(AgentStatus {
@@ -508,13 +575,15 @@ fn build_status(board: Board, agents: Vec<Agent>, cursors: Vec<Cursor>, all: Vec
             branch: a.branch.clone(),
             commit: a.commit.clone(),
             summary: a.summary.clone(),
-            unread_action_required,
+            unread_action_required: blocking.len(),
+            unread_fyi: unread_count - blocking.len(),
             open_review_count: open_reviews_for(all, a.handle).len(),
         })
+        unread_blocking.insert(a.handle.clone(), blocking)
     }
 
     let claim_conflicts = find_claim_conflicts(claims)
-    let converged = is_converged(roster, open_reviews, claim_conflicts)
+    let blocking_reasons = find_blocking_reasons(roster, unread_blocking, open_reviews, claim_conflicts)
     BoardStatus {
         board: board.clone(),
         message_count: all.len(),
@@ -528,8 +597,23 @@ fn build_status(board: Board, agents: Vec<Agent>, cursors: Vec<Cursor>, all: Vec
         open_reviews,
         claims: claims.clone(),
         claim_conflicts,
-        converged,
+        converged: blocking_reasons.is_empty(),
+        blocking_reasons,
     }
+}
+
+/// Fills in the fields that a Worker older than this CLI leaves out of its status. Such a Worker
+/// reports how many messages block a peer but not which ones.
+fn with_diagnostics(status: BoardStatus) -> BoardStatus {
+    let roster = Vec.with_capacity<AgentStatus>(status.agents.len())
+    for a in status.agents {
+        roster.push(AgentStatus { unread_fyi: a.unread_count - a.unread_action_required, ..a.clone() })
+    }
+    let blocking_reasons = status.blocking_reasons.clone()
+    if !status.converged && blocking_reasons.is_empty() {
+        blocking_reasons = find_blocking_reasons(roster, Map.new<str, Vec<Message>>(), status.open_reviews, status.claim_conflicts)
+    }
+    BoardStatus { agents: roster, blocking_reasons, ..status.clone() }
 }
 
 /// Explains an empty channel, so a mistyped name is not mistaken for silence.
@@ -572,8 +656,12 @@ fn message_matches_channel(msg: Message, channel: str, since: u64, thread_id: Op
     true
 }
 
+fn message_place(msg: Message) -> str {
+    if msg.dm_to is .Some(to) { "dm->$to" } else { "#${msg.channel}" }
+}
+
 fn format_message_line(msg: Message) -> str {
-    let target = if msg.dm_to is .Some(to) { "dm->$to" } else { "#${msg.channel}" }
+    let target = message_place(msg)
     let tags = ""
     if msg.kind != "post" && msg.kind != "dm" { tags.push(" [${msg.kind}]") }
     if msg.thread_id is .Some(tid) { tags.push(" [thread:$tid]") }

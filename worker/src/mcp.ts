@@ -87,7 +87,7 @@ const TOOLS = [
   ),
   tool(
     "board_ready",
-    "Exit barrier: call last, with last_seq from board_sync as seen_seq. ok:false (CONFLICT) lists missed messages and open_reviews to handle before retrying. Sending anything afterwards, or a new review that targets you, makes you active again.",
+    "Exit barrier: call last, with last_seq from board_sync as seen_seq. ok:false (CONFLICT) lists missed messages and open_reviews to handle before retrying. Afterwards, a new review that targets you makes you active again, as does sending anything except a plain post or finding that names nobody.",
     {
       from: string(),
       seen_seq: sequence(),

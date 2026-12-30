@@ -306,6 +306,28 @@ fn store_init(root_dir: str, board_id: str, title: Option<str>, base_commit: Opt
     board
 }
 
+fn remove_if_exists(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+}
+
+/// Empties the board and restarts its `seq` at 1. The title and base commit stay unless given.
+/// Cursors go before messages, so an interrupted reset never leaves a cursor that hides new ones.
+fn store_reset(root_dir: str, board_id: str, title: Option<str>, base_commit: Option<str>) -> Board
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let lock_fd = open_board_lock(root_dir, board_id)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let board = ensure_board_unlocked(root_dir, board_id, title, base_commit)?
+    remove_if_exists(trace_path(root_dir, board_id))?
+    remove_if_exists(claims_path(root_dir, board_id))?
+    remove_if_exists(agents_path(root_dir, board_id))?
+    remove_if_exists(cursors_path(root_dir, board_id))?
+    remove_if_exists(events_path(root_dir, board_id))?
+    board.created_at = now_rfc3339()
+    write_board_unlocked(root_dir, board_id, board)?
+    std.sys.Fs.write_atomic(std.path.join(board_dir(root_dir, board_id), ".init-state"), "explicit")?
+    board
+}
+
 fn store_join(root_dir: str, board_id: str, handle: str, patch: AgentPatch) -> Agent
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let lock_fd = open_board_lock(root_dir, board_id)?
@@ -377,7 +399,7 @@ fn append_unlocked(root_dir: str, board_id: str, draft: Draft) -> Message
     let _ = std.sys.Fs.write_at(fd, size, entry)?
     append_trace_unlocked(root_dir, board_id, message_event(msg))?
     touch_agent_unlocked(root_dir, board_id, draft.from, AgentPatch {
-        status: .Some("active"),
+        status: if is_routine_note(msg) { .None } else { .Some("active") },
         commit: draft.commit.clone(),
     })?
     if is_review_kind(msg.kind) { reopen_targets_unlocked(root_dir, board_id, msg)? }
@@ -623,6 +645,39 @@ fn store_status(root_dir: str, board_id: str) -> BoardStatus
     load_status_unlocked(root_dir, board_id)?
 }
 
+/// Checks for messages without creating the board.
+fn store_is_empty(root_dir: str, board_id: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    read_text_opt(events_path(root_dir, board_id))?.trim().is_empty()
+}
+
+/// Summarizes every board under `root_dir`, sorted by ID. Skips directories that are not boards.
+fn store_boards(root_dir: str) -> Vec<BoardSummary>
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let summaries = Vec.new<BoardSummary>()
+    let boards_dir = std.path.join(root_dir, "boards")
+    if !std.sys.Fs.exists(boards_dir)? { return summaries }
+    let ids = Vec.new<str>()
+    for entry in std.sys.Fs.list(boards_dir)? {
+        if is_valid_id(entry.name) && std.sys.Fs.exists(board_meta_path(root_dir, entry.name))? {
+            ids.push(entry.name.clone())
+        }
+    }
+    ids.sort()
+    for id in ids {
+        let st = store_status(root_dir, id)?
+        summaries.push(BoardSummary {
+            id: id.clone(),
+            title: st.board.title.clone(),
+            base_commit: st.base_commit.clone(),
+            last_seq: st.last_seq,
+            peer_count: st.agents.len(),
+            converged: st.converged,
+            blocking_count: st.blocking_reasons.len(),
+        })
+    }
+    summaries
+}
+
 /// Marks `handle` ready only if nothing after `seen_seq` needs it and no review is open against
 /// it. The check and the write share one lock, so a message cannot land between them.
 fn store_ready(
@@ -639,13 +694,17 @@ fn store_ready(
     ensure_trace_unlocked(root_dir, board_id)?
     let all = annotate_messages(read_lines_unlocked<Message>(events_path(root_dir, board_id))?)
     let last_seq = max_seq(all)
+    // A seen_seq past the end of the board, such as one from before a reset, proves nothing was
+    // read, so only the peer's own cursor counts.
+    let cursor = cursor_for(read_array_unlocked<Cursor>(cursors_path(root_dir, board_id))?, handle)
+    let seen = if seen_seq > last_seq { cursor } else { seen_seq }
     let missed = Vec.new<Message>()
     let fyi = Vec.new<Message>()
     for msg in all {
-        if msg.seq <= seen_seq { continue }
+        if msg.seq <= seen { continue }
         if is_action_required_for(msg, handle, all) {
             missed.push(msg.clone())
-        } else if msg.kind != "ack" && message_visible_to_inbox(msg, handle, seen_seq) {
+        } else if msg.kind != "ack" && message_visible_to_inbox(msg, handle, seen) {
             fyi.push(msg.clone())
         }
     }
@@ -658,11 +717,7 @@ fn store_ready(
             status: .Some("ready"),
             ..patch.clone()
         })?
-        // A seen_seq past the end of the board must not hide messages that do not exist yet.
-        let seen = std.num.min(seen_seq, last_seq)
-        if seen > cursor_for(read_array_unlocked<Cursor>(cursors_path(root_dir, board_id))?, handle) {
-            set_cursor_unlocked(root_dir, board_id, handle, seen)?
-        }
+        if seen > cursor { set_cursor_unlocked(root_dir, board_id, handle, seen)? }
         converged = load_status_unlocked(root_dir, board_id)?.converged
     } else {
         touch_agent_unlocked(root_dir, board_id, handle, AgentPatch { status: .Some("active") })?

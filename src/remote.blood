@@ -212,6 +212,14 @@ fn remote_init(remote: Remote, title: Option<str>, base_commit: Option<str>) -> 
     }))?
 }
 
+fn remote_reset(remote: Remote, title: Option<str>, base_commit: Option<str>) -> Board
+    needs { std.sys.Process } fails { RemoteError } {
+    board_post<Board>(remote, "reset", std.json.encode(RemoteInit {
+        title: title.clone(),
+        base_commit: base_commit.clone(),
+    }))?
+}
+
 fn remote_join(remote: Remote, handle: str, patch: AgentPatch) -> Agent
     needs { std.sys.Process } fails { RemoteError } {
     board_post<Agent>(remote, "join", std.json.encode(RemoteJoin {
@@ -301,7 +309,7 @@ fn remote_inbox(remote: Remote, handle: str, peek: bool) -> InboxResult
 
 fn remote_status(remote: Remote) -> BoardStatus
     needs { std.sys.Process } fails { RemoteError } {
-    board_get<BoardStatus>(remote, "status")?
+    with_diagnostics(board_get<BoardStatus>(remote, "status")?)
 }
 
 fn is_rpc_reply(body: str) -> bool {

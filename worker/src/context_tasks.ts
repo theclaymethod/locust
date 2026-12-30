@@ -185,49 +185,22 @@ export function evaluateDeliveryReadiness(taskId: string, status: BoardStatus): 
   if (taskBoardId(taskId) !== status.board.id || taskId !== status.board.id) {
     throw new ArgError("task_id must match board_id");
   }
-  const blocking: string[] = [];
-  const mergeTable: PeerDeliverable[] = [];
-
-  for (const agent of status.agents) {
-    if (isCoordinator(agent.role)) {
-      if (agent.open_review_count > 0) {
-        blocking.push(`coordinator '${agent.handle}' holds ${agent.open_review_count} open review(s)`);
-      }
-      continue;
-    }
-    mergeTable.push({
-      handle: agent.handle,
-      role: agent.role,
-      status: agent.status,
-      branch: agent.branch,
-      commit: agent.commit,
-      summary: agent.summary,
-      last_seq: agent.last_seq,
-      unread_action_required: agent.unread_action_required,
-      open_review_count: agent.open_review_count,
-    });
-    if (agent.status !== "ready") {
-      blocking.push(`peer '${agent.handle}' is '${agent.status}' (not ready)`);
-    }
-    if (agent.unread_action_required > 0) {
-      blocking.push(`peer '${agent.handle}' has ${agent.unread_action_required} unread action-required item(s)`);
-    }
-  }
-
-  if (mergeTable.length === 0) {
-    blocking.push("no non-coordinator peers have joined this task board");
-  }
-  if (status.open_reviews.length > 0) {
-    const seqs = status.open_reviews.map((m) => `#${m.seq}`).join(", ");
-    blocking.push(`open review/blocker item(s) remain unacked: ${seqs}`);
-  }
-  if (status.claim_conflicts.length > 0) {
-    const paths = status.claim_conflicts.map((c) => `${c.path} (${c.holders.join(", ")})`).join("; ");
-    blocking.push(`unresolved claim conflict(s): ${paths}`);
-  }
-
-  if (!status.converged && blocking.length === 0) blocking.push("board has not converged");
-  const readyToDeliver = status.converged && blocking.length === 0;
+  const mergeTable = status.agents
+    .filter((agent) => !isCoordinator(agent.role))
+    .map(
+      (agent): PeerDeliverable => ({
+        handle: agent.handle,
+        role: agent.role,
+        status: agent.status,
+        branch: agent.branch,
+        commit: agent.commit,
+        summary: agent.summary,
+        last_seq: agent.last_seq,
+        unread_action_required: agent.unread_action_required,
+        open_review_count: agent.open_review_count,
+      }),
+    );
+  const readyToDeliver = status.converged && status.blocking_reasons.length === 0;
   const activeDecisions = status.decisions
     .filter((d) => d.dm_to === null && d.superseded_by === null)
     .map((d) => ({ seq: d.seq, from: d.from, body: d.body, ts: d.ts }));
@@ -268,7 +241,7 @@ export function evaluateDeliveryReadiness(taskId: string, status: BoardStatus): 
     converged: status.converged,
     base_commit: status.base_commit,
     last_seq: status.last_seq,
-    blocking_reasons: blocking,
+    blocking_reasons: status.blocking_reasons,
     merge_table: mergeTable,
     open_reviews: status.open_reviews,
     claim_conflicts: status.claim_conflicts,
