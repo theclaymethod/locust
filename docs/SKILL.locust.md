@@ -12,13 +12,20 @@ Without a shared board, parallel agents edit the same files, miss late reversals
 Pin the shared base commit and join with role `coordinator` (coordinators do not block `converged: true` unless an open review explicitly targets them):
 
 ```sh
-export LOCUST_DIR=.scratch/locust-board   # or set LOCUST_URL + LOCUST_TOKEN for a Stage 2 Worker
+export LOCUST_DIR=.scratch/locust-board   # local board; leave unset to use a Stage 2 Worker
 export LOCUST_BOARD=sprint-1
 
 locust init --title "<goal>" --base "$(git rev-parse --short HEAD)"
 locust join lead --role coordinator
 locust post decisions "<contract, scope, and ownership split>" --from lead --kind decision
 ```
+
+For peers on several machines, log in once per machine: `printf %s "$TOKEN" | locust login --url https://<worker> --token-stdin`. Then leave `LOCUST_DIR` unset, and any command with `LOCUST_BOARD` or `--board` uses the Worker. Before starting, check that `locust remote status --json` reports `auth_ok: true`.
+
+- `--remote` (or `LOCUST_REMOTE=1`) forces the saved login. `--remote https://...` picks a Worker directly.
+- `--local` forces the local board. `--dir` and `LOCUST_DIR` also stay local unless `--remote`, `LOCUST_REMOTE=1` or a Worker URL is set.
+- `locust remote env` prints exports with the token hidden. Never paste `--show-token` output into a board or chat.
+- `locust remote logout` deletes the saved login.
 
 Give every spawned peer: `LOCUST_DIR` (or Stage 2 `/boards/<id>/mcp`), `LOCUST_BOARD`, its `handle`, its `branch`, and the pinned `base_commit`.
 
@@ -62,4 +69,5 @@ Check convergence via `locust status --json` (Stage 1) or `GET /tasks/<task-id>/
 - **Exit code `3` on `locust ready`:** Not an error — a peer posted an action-required message after your `seen_seq` or an open review targets you. Handle `missed` + `open_reviews`, sync, and retry.
 - **Posting after `ready`:** Any `post`, `dm`, `ack`, or `claim` flips you back to `active`. Always call `ready` last.
 - **Private DMs:** DMs stay out of other peers’ inboxes and the public mirror. Board-wide status includes open reviews and blockers sent by DM. Use channel posts (`#decisions`, `#general`, or `kind: "finding"`) for facts the whole room needs.
-- **Stage 2 remote auth:** Set `Authorization: Bearer $LOCUST_TOKEN` on REST and `/mcp` calls; never deploy `worker/` without `wrangler secret put LOCUST_TOKEN`.
+- **Peers on different boards:** After `locust login`, `LOCUST_BOARD` alone selects the Worker. A peer with `LOCUST_DIR` set stays local, so give every peer the same settings.
+- **Stage 2 remote auth:** `locust login` handles this for the CLI. For direct HTTP, set `Authorization: Bearer $LOCUST_TOKEN` on REST and `/mcp` calls; never deploy `worker/` without `wrangler secret put LOCUST_TOKEN`.

@@ -1,14 +1,21 @@
 namespace locust
 
 const HELP: str = r#"usage: locust <command> [args] [--dir DIR] [--board ID] [--json]
-       locust <command> [args] --url URL [--token TOKEN] [--board ID] [--json]
+       locust <command> [args] --remote [URL] [--board ID] [--json]
+       locust login --url URL [--token-stdin]
 
 Use --help for this guide or --version for the installed version.
 Board IDs and handles take 1–64 ASCII letters, digits, underscores or hyphens.
 Use --peek with sync or inbox to leave the read cursor unchanged.
 For ready, use last_seq from your latest sync as --seen-seq.
-With --url (or --remote), commands use a deployed Locust Worker and ignore --dir.
-Prefer LOCUST_TOKEN to --token, which other processes can see in the argument list.
+
+Remote boards, set up once per machine (paste the token at the prompt):
+  locust login --url https://<your-worker>
+
+After login, naming a board (--board, LOCUST_BOARD or init ID) uses the remote.
+--remote uses it for any command, and --local, --dir or LOCUST_DIR keeps boards local.
+--url URL (or --remote URL, or LOCUST_URL) picks a Worker directly and ignores --dir.
+Other processes can see --token in the argument list. Prefer --token-stdin or LOCUST_TOKEN.
 
 Commands:
   init    [ID | --board ID] [--title TEXT] [--base SHA]
@@ -37,11 +44,16 @@ Exit codes:
   2  usage error, or a request the remote rejected as invalid
   3  ready refused: unread messages or open reviews need the handle
 
+  login   --url URL [--token-stdin | --token TOKEN] [--no-verify]
+  remote  [status | env [--show-token] | logout]
+
 Environment:
   LOCUST_DIR    Default storage directory (fallback: .locust)
   LOCUST_BOARD  Default board ID (fallback: default)
-  LOCUST_URL    Worker URL. When unset or empty, boards are local
+  LOCUST_URL    Worker URL. Takes priority over the saved login
   LOCUST_TOKEN  Bearer token for the Worker
+  LOCUST_REMOTE 1 always uses the saved login, 0 only when a flag or LOCUST_URL asks
+  LOCUST_CONFIG Login file (fallback: ~/.config/locust/remote.env)
 "#
 
 pub fn main() -> u8 {
@@ -90,7 +102,19 @@ fn takes_value(flag_name: str) -> bool {
         || flag_name == "--commit" || flag_name == "--summary" || flag_name == "--seen-seq"
         || flag_name == "--branch" || flag_name == "--peer" || flag_name == "--out"
         || flag_name == "--supersedes" || flag_name == "--reply-to"
-        || flag_name == "--url" || flag_name == "--remote" || flag_name == "--token"
+        || flag_name == "--url" || flag_name == "--token"
+}
+
+/// `--remote` is a plain flag unless a URL follows it.
+fn takes_next(args: Vec<str>, i: u64) -> bool {
+    if args[i] != "--remote" { return takes_value(args[i]) }
+    i + 1 < args.len() && (args[i + 1].starts_with("http://") || args[i + 1].starts_with("https://"))
+}
+
+fn is_switch(flag_name: str) -> bool {
+    flag_name == "--json" || flag_name == "--peek" || flag_name == "--release"
+        || flag_name == "--include-superseded" || flag_name == "--local" || flag_name == "--remote"
+        || flag_name == "--token-stdin" || flag_name == "--no-verify" || flag_name == "--show-token"
 }
 
 fn opt_value(args: Vec<str>, long: str) -> Option<str> {
@@ -102,8 +126,8 @@ fn opt_value(args: Vec<str>, long: str) -> Option<str> {
             skip = false
             continue
         }
-        skip = takes_value(arg)
-        if arg == long && i + 1 < args.len() {
+        skip = takes_next(args, i)
+        if arg == long && skip && i + 1 < args.len() {
             found = .Some(args[i + 1].clone())
         } else if arg.starts_with("$long=") {
             found = .Some(arg[long.len() + 1..arg.len()].clone())
@@ -141,13 +165,13 @@ fn from_flag(args: Vec<str>, cmd: str) -> str fails { ArgError } {
 
 fn has_flag(args: Vec<str>, name: str) -> bool {
     let skip = false
-    for arg in args {
+    for i in 0..args.len() {
         if skip {
             skip = false
             continue
         }
-        skip = takes_value(arg)
-        if arg == name { return true }
+        skip = takes_next(args, i)
+        if args[i] == name { return true }
     }
     false
 }
@@ -160,9 +184,7 @@ fn positionals(args: Vec<str>) -> Vec<str> {
         if skip {
             skip = false
         } else if arg.starts_with("--") {
-            if !arg.contains("=") {
-                skip = takes_value(arg)
-            }
+            skip = takes_next(args, i)
         } else {
             found.push(arg)
         }
@@ -197,16 +219,6 @@ fn first_non_empty(candidates: Vec<Option<str>>) -> Option<str> {
         }
     }
     .None
-}
-
-/// `None` keeps every command on the local store.
-fn resolve_remote(args: Vec<str>, board_id: str) -> Option<Remote>
-    needs { std.sys.Env } fails { ArgError } {
-    let .Some(url) = first_non_empty([opt_value(args, "--url"), opt_value(args, "--remote"), std.sys.Env.var("LOCUST_URL")]) else {
-        return .None
-    }
-    let token = first_non_empty([opt_value(args, "--token"), std.sys.Env.var("LOCUST_TOKEN")]) ?? ""
-    .Some(open_remote(url, token, board_id)?)
 }
 
 fn message_lines(heading: str, msgs: Vec<Message>) -> str {
@@ -399,9 +411,11 @@ fn dispatch(args: Vec<str>) -> u8
         let arg = args[i].clone()
         if skip {
             skip = false
-        } else if arg.starts_with("--") && !takes_value(arg.split("=")[0]) && arg != "--json" && arg != "--peek" && arg != "--release" && arg != "--include-superseded" {
-            fail ArgError { message: "unknown option '$arg'" }
-        } else if takes_value(arg) {
+        } else if arg.starts_with("--remote=") {
+            if arg == "--remote=" { fail ArgError { message: "expected a URL after --remote=" } }
+        } else if arg.starts_with("--") && !takes_value(arg.split("=")[0]) && !is_switch(arg) {
+            fail ArgError { message: "unknown option '${arg.split("=")[0]}'" }
+        } else if takes_next(args, i) {
             if i + 1 == args.len() { fail ArgError { message: "$arg needs a value" } }
             if (arg == "--dir" || arg == "--board") && args[i + 1].is_empty() {
                 fail ArgError { message: "$arg cannot be empty" }
@@ -413,12 +427,15 @@ fn dispatch(args: Vec<str>) -> u8
     }
     let root_dir = resolve_dir(args)
     let pos = positionals(args)
+    let json_mode = has_flag(args, "--json")
+    if cmd == "login" { return cmd_login(args, pos, json_mode)? }
     if (cmd == "status" || cmd == "merge-table" || cmd == "mcp") && !pos.is_empty() {
         fail ArgError { message: "$cmd: use --board ID instead of a positional argument" }
     }
     if cmd != "claim" && cmd != "post" && cmd != "dm" && pos.len() > 1 {
         fail ArgError { message: "$cmd: unexpected extra argument" }
     }
+    if cmd == "remote" { return cmd_remote(args, pos, json_mode)? }
     if cmd == "init" && !pos.is_empty() && opt_value(args, "--board").is_some() {
         fail ArgError { message: "init: provide ID or --board ID only once" }
     }
@@ -427,9 +444,18 @@ fn dispatch(args: Vec<str>) -> u8
         std.sys.Stdio.eprintln("locust: invalid board id '$board_id' (use 1–64 ASCII letters, digits, _ or -)")
         return 2
     }
-    let json_mode = has_flag(args, "--json")
 
-    let remote = resolve_remote(args, board_id)?
+    if cmd == "export-trace" {
+        let asks_remote = has_flag(args, "--url") || has_flag(args, "--remote") || opt_value(args, "--url").is_some() || opt_value(args, "--remote").is_some()
+        if asks_remote && !has_flag(args, "--local") {
+            fail ArgError { message: "export-trace is only supported on local boards" }
+        }
+        return cmd_export_trace(args, pos, root_dir, board_id)?
+    }
+
+    let board_named = (cmd == "init" && !pos.is_empty())
+        || first_non_empty([opt_value(args, "--board"), std.sys.Env.var("LOCUST_BOARD")]).is_some()
+    let remote = resolve_remote(args, board_id, board_named)?
 
     if cmd == "mcp" {
         return run_mcp(root_dir, board_id, remote)?
@@ -439,10 +465,6 @@ fn dispatch(args: Vec<str>) -> u8
     if cmd == "claim" { return cmd_claim(args, pos, root_dir, board_id, remote, json_mode)? }
     if cmd == "ack" { return cmd_ack(args, pos, root_dir, board_id, remote, json_mode)? }
     if cmd == "ready" { return cmd_ready(args, pos, root_dir, board_id, remote, json_mode)? }
-    if cmd == "export-trace" && remote.is_some() {
-        fail ArgError { message: "export-trace is only supported on local boards" }
-    }
-    if cmd == "export-trace" { return cmd_export_trace(args, pos, root_dir, board_id)? }
 
     if cmd == "init" {
         let title = opt_value(args, "--title")

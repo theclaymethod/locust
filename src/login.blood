@@ -1,0 +1,452 @@
+namespace locust
+
+// The saved remote login (`remote.env`) and the `login` and `remote` commands that manage it.
+// Tokens reach output only through `redact_token`, except for `remote env --show-token`.
+
+const PRIVATE_FILE_MODE: u32 = 384
+const MIN_TOKEN_LEN_TO_HINT: u64 = 8
+const NOT_LOGGED_IN: str = "not logged in; run 'locust login --url <URL> --token-stdin'"
+
+struct SavedRemote {
+    url: Option<str> = .None,
+    token: Option<str> = .None,
+}
+
+/// `source` says where the URL came from: flag, env or config.
+struct RemoteChoice {
+    url: str,
+    token: str,
+    source: str,
+}
+
+struct Probe {
+    reachable: bool = false,
+    service: Option<str> = .None,
+    version: Option<str> = .None,
+    auth_ok: bool = false,
+    error: Option<str> = .None,
+}
+
+@derive(std.Json)
+struct LoginReport {
+    ok: bool,
+    url: str,
+    token_redacted: str,
+    config_path: str,
+    verified: bool,
+    service: Option<str>,
+    version: Option<str>,
+}
+
+@derive(std.Json)
+struct RemoteReport {
+    configured: bool,
+    config_path: Option<str>,
+    source: str,
+    url: Option<str>,
+    token_redacted: Option<str>,
+    reachable: bool,
+    service: Option<str>,
+    version: Option<str>,
+    auth_ok: bool,
+    error: Option<str>,
+}
+
+@derive(std.Json)
+struct RemoteEnvReport {
+    url: str,
+    token_redacted: Option<str>,
+    @std.Json(omit_empty) token: Option<str>,
+}
+
+@derive(std.Json)
+struct LogoutReport {
+    ok: bool,
+    removed: bool,
+    config_path: str,
+}
+
+/// `None` when no variable names a location, which reads as not logged in.
+fn config_path() -> Option<str> needs { std.sys.Env } {
+    if first_non_empty([std.sys.Env.var("LOCUST_CONFIG")]) is .Some(path) { return .Some(path) }
+    if first_non_empty([std.sys.Env.var("XDG_CONFIG_HOME")]) is .Some(dir) {
+        return .Some(std.path.join(dir, "locust/remote.env"))
+    }
+    if first_non_empty([std.sys.Env.var("HOME")]) is .Some(home) {
+        return .Some(std.path.join(home, ".config/locust/remote.env"))
+    }
+    .None
+}
+
+fn require_config_path() -> str needs { std.sys.Env } fails { ArgError } {
+    config_path() ?? fail ArgError { message: "cannot locate remote.env: set HOME or LOCUST_CONFIG" }
+}
+
+fn is_shell_safe(value: str) -> bool {
+    let bytes: [u8] = value
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let alphanumeric = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        let punctuation = c == '-' || c == '_' || c == '.' || c == '/' || c == ':' || c == '+' || c == '=' || c == '%' || c == '@' || c == ','
+        if !alphanumeric && !punctuation { return false }
+    }
+    true
+}
+
+/// Quotes only when needed, so sourcing the file never runs part of a value.
+fn shell_value(value: str) -> str {
+    if is_shell_safe(value) { return value.clone() }
+    let escaped = value.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+fn unquote(raw: str) -> str {
+    let value = raw.trim()
+    if value.len() >= 2 {
+        let inner = value[1..value.len() - 1].clone()
+        if value.starts_with("'") && value.ends_with("'") { return inner.replace("'\\''", "'") }
+        if value.starts_with("\"") && value.ends_with("\"") { return inner }
+    }
+    value.clone()
+}
+
+fn parse_saved_remote(text: str) -> SavedRemote {
+    let saved = SavedRemote {}
+    for raw_line in text.lines() {
+        let line = raw_line.trim().clone()
+        if line.starts_with("#") { continue }
+        if line.starts_with("export ") { line = line[7..line.len()].trim().clone() }
+        if line.starts_with("LOCUST_URL=") {
+            saved.url = first_non_empty([.Some(unquote(line[11..line.len()]))])
+        } else if line.starts_with("LOCUST_TOKEN=") {
+            saved.token = first_non_empty([.Some(unquote(line[13..line.len()]))])
+        }
+    }
+    saved
+}
+
+fn load_saved_remote() -> SavedRemote needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(path) = config_path() else { return SavedRemote {} }
+    parse_saved_remote(read_text_opt(path)?)
+}
+
+/// The temp file is private from the moment it exists, and the rename replaces any older file
+/// together with its permissions.
+fn write_private_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
+    if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let temp_path = "$path.$pid.$nonce.tmp"
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(temp_path),
+        std.sys.OpenHow.CreateNew,
+        PRIVATE_FILE_MODE
+    )?
+    let failure: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, text)?
+        .None
+    } catch {
+        error => .Some(error)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if failure.is_none() {
+        failure = try {
+            std.sys.Fs.rename(temp_path, path)?
+            .None
+        } catch {
+            error => .Some(error)
+        }
+    }
+    if failure is .Some(error) {
+        try { std.sys.Fs.remove(temp_path)? } catch { std.sys.IoError { .. } => {} }
+        fail error
+    }
+}
+
+/// Shows the last four characters only when they are a small part of the token.
+fn redact_token(token: str) -> str {
+    let bytes: [u8] = token
+    if bytes.len() < MIN_TOKEN_LEN_TO_HINT { return "****" }
+    for i in 0..bytes.len() {
+        if bytes[i] >= 128 { return "****" }
+    }
+    "****${token[token.len() - 4..token.len()]}"
+}
+
+fn redact_optional(token: str) -> Option<str> {
+    if token.is_empty() { .None } else { .Some(redact_token(token)) }
+}
+
+/// A saved URL keeps its saved token ahead of the environment's, so the pair stays together.
+fn choose_saved(args: Vec<str>, saved: SavedRemote) -> Option<RemoteChoice> needs { std.sys.Env } {
+    let .Some(url) = saved.url else { return .None }
+    let token = first_non_empty([opt_value(args, "--token"), saved.token.clone(), std.sys.Env.var("LOCUST_TOKEN")]) ?? ""
+    .Some(RemoteChoice { url: url.clone(), token, source: "config" })
+}
+
+fn normalize_remote_url(raw: str) -> str {
+    let url = raw.trim().clone()
+    while url.ends_with("/") {
+        url = url[0..url.len() - 1].clone()
+    }
+    url
+}
+
+fn choose_explicit(args: Vec<str>) -> Option<RemoteChoice>
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let flag_url = first_non_empty([opt_value(args, "--url"), opt_value(args, "--remote")])
+    let .Some(url) = first_non_empty([flag_url.clone(), std.sys.Env.var("LOCUST_URL")]) else { return .None }
+    let given = first_non_empty([opt_value(args, "--token"), std.sys.Env.var("LOCUST_TOKEN")])
+    let token = if given is .Some(text) {
+        text
+    } else {
+        let saved = load_saved_remote()?
+        if saved.url is .Some(saved_url) && normalize_remote_url(saved_url) == normalize_remote_url(url) {
+            saved.token ?? ""
+        } else {
+            ""
+        }
+    }
+    .Some(RemoteChoice { url, token, source: if flag_url.is_some() { "flag" } else { "env" } })
+}
+
+/// The remote that `locust remote` describes, whether or not a board command would select it.
+fn configured_remote(args: Vec<str>) -> Option<RemoteChoice>
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if choose_explicit(args)? is .Some(choice) { return .Some(choice) }
+    choose_saved(args, load_saved_remote()?)
+}
+
+/// `None` keeps the command on the local store.
+fn resolve_remote(args: Vec<str>, board_id: str, board_named: bool) -> Option<Remote>
+    needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, ArgError } {
+    if has_flag(args, "--local") { return .None }
+    if choose_explicit(args)? is .Some(choice) {
+        return .Some(open_remote(choice.url, choice.token, board_id)?)
+    }
+    let preference = (std.sys.Env.var("LOCUST_REMOTE") ?? "").trim().lower()
+    let wants_remote = has_flag(args, "--remote") || preference == "1" || preference == "true" || preference == "yes"
+    if !wants_remote {
+        let refuses_remote = preference == "0" || preference == "false" || preference == "no"
+        let names_dir = first_non_empty([opt_value(args, "--dir"), std.sys.Env.var("LOCUST_DIR")]).is_some()
+        if refuses_remote || names_dir || !board_named { return .None }
+    }
+    let .Some(choice) = choose_saved(args, load_saved_remote()?) else {
+        if wants_remote { fail ArgError { message: NOT_LOGGED_IN } }
+        return .None
+    }
+    .Some(open_remote(choice.url, choice.token, board_id)?)
+}
+
+fn check_health(remote: Remote, mut probe: Probe) needs { std.sys.Process } fails { RemoteError } {
+    let anonymous = Remote { base_url: remote.base_url.clone(), token: "", board_id: "" }
+    let reply = http_request(anonymous, "GET", "/health", .None)?
+    if reply.status != 200 { fail status_error(reply) }
+    let health = try { std.json.Value.parse(reply.body)? } catch {
+        std.json.Bad { .. } => fail RemoteError { message: "${remote.base_url}/health did not return JSON; is this a Locust Worker?" }
+    }
+    if !(json_bool(health, "ok") ?? false) {
+        fail RemoteError { message: "${remote.base_url}/health did not report ok: true; is this a Locust Worker?" }
+    }
+    probe.reachable = true
+    probe.service = json_str(health, "service")
+    probe.version = json_str(health, "version")
+}
+
+/// `ping` passes the Worker's auth check without opening a board.
+fn check_auth(remote: Remote, mut probe: Probe) needs { std.sys.Process } fails { RemoteError } {
+    let reply = http_request(remote, "POST", "/mcp", .Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))?
+    if reply.status == 401 || reply.status == 403 {
+        fail RemoteError { message: "the server rejected the token (HTTP ${reply.status})" }
+    }
+    if reply.status != 200 { fail status_error(reply) }
+    let answered = try {
+        let answer = std.json.Value.parse(reply.body)?
+        (json_str(answer, "jsonrpc") ?? "") == "2.0" && (json_u64(answer, "id") ?? 0) == 1 && answer.get_view("result").is_some()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !answered { fail RemoteError { message: "${remote.base_url}/mcp did not answer the ping with a JSON-RPC result" } }
+    probe.auth_ok = true
+}
+
+fn probe_remote(remote: Remote) -> Probe needs { std.sys.Process } {
+    let probe = Probe {}
+    try {
+        check_health(remote, mut probe)?
+        check_auth(remote, mut probe)?
+    } catch {
+        RemoteError { message, .. } => { probe.error = .Some(message) }
+    }
+    probe
+}
+
+/// Best effort: without `stty` the prompt still works, but the terminal shows the token.
+fn set_terminal_echo(on: bool) needs { std.sys.Process } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, if on { "stty echo </dev/tty" } else { "stty -echo </dev/tty" })
+    try { let _ = std.sys.Process.run(cmd)? } catch { _ => {} }
+}
+
+fn read_stdin_line() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.bytes.Bytes.new()
+    loop {
+        if std.sys.Stdio.read_in(mut input)? == 0 { break }
+        if input.to_str()?.contains("\n") { break }
+    }
+    input.to_str()?.split("\n")[0].trim().clone()
+}
+
+fn prompt_token() -> str
+    needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Stdio.write_err_bytes("Enter LOCUST_TOKEN (or use --token-stdin): ")?
+    if !std.sys.Stdio.is_tty(0) { return read_stdin_line()? }
+    set_terminal_echo(false)
+    defer {
+        set_terminal_echo(true)
+        std.sys.Stdio.eprintln("")
+    }
+    read_stdin_line()?
+}
+
+fn login_token(args: Vec<str>) -> str
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed, ArgError } {
+    let token = if has_flag(args, "--token-stdin") {
+        std.sys.Stdio.read_all_bytes(65536)?.to_str()?.trim().clone()
+    } else if opt_value(args, "--token") is .Some(given) {
+        given
+    } else if first_non_empty([std.sys.Env.var("LOCUST_TOKEN")]) is .Some(from_env) {
+        from_env
+    } else {
+        prompt_token()?
+    }
+    if token.is_empty() { fail ArgError { message: "login: the token is empty" } }
+    token
+}
+
+fn cmd_login(args: Vec<str>, pos: Vec<str>, json_mode: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, RemoteError, std.Malformed, ArgError } {
+    if !pos.is_empty() {
+        fail ArgError { message: "usage: locust login --url <URL> [--token <TOKEN> | --token-stdin] [--no-verify] [--json]" }
+    }
+    let path = require_config_path()?
+    let given_url = first_non_empty([opt_value(args, "--url"), opt_value(args, "--remote"), std.sys.Env.var("LOCUST_URL")])
+    let raw_url = if given_url is .Some(url) { url } else {
+        load_saved_remote()?.url ?? fail ArgError { message: "login: --url <URL> is required" }
+    }
+    let _ = open_remote(raw_url, "", "")?
+    let remote = open_remote(raw_url, login_token(args)?, "")?
+
+    let verify = !has_flag(args, "--no-verify")
+    let probe = if verify { probe_remote(remote) } else { Probe {} }
+    if probe.error is .Some(message) {
+        fail RemoteError { message: "login failed, nothing saved: $message" }
+    }
+    write_private_atomic(path, "LOCUST_URL=${shell_value(remote.base_url)}\nLOCUST_TOKEN=${shell_value(remote.token)}\n")?
+
+    let redacted = redact_token(remote.token)
+    if json_mode {
+        std.sys.Stdio.write_out("${pretty_json(std.json.encode(LoginReport {
+            ok: true,
+            url: remote.base_url.clone(),
+            token_redacted: redacted,
+            config_path: path,
+            verified: verify,
+            service: probe.service.clone(),
+            version: probe.version.clone(),
+        }))}\n")?
+        return 0
+    }
+    let server = if verify { "${probe.service ?? "unknown service"} ${probe.version ?? "(no version)"}" } else { "not verified" }
+    std.sys.Stdio.write_out("Logged in to ${remote.base_url} ($server)\nToken $redacted saved to $path\n")?
+    0
+}
+
+fn cmd_remote_status(args: Vec<str>, json_mode: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, ArgError } {
+    let path = config_path()
+    let choice = configured_remote(args)?
+    let remote: Option<Remote> = if choice is .Some(found) { .Some(open_remote(found.url, found.token, "")?) } else { .None }
+    let probe = if remote is .Some(target) { probe_remote(target) } else { Probe {} }
+    let report = RemoteReport {
+        configured: remote.is_some(),
+        config_path: path,
+        source: if choice is .Some(found) { found.source.clone() } else { "none" },
+        url: if remote is .Some(target) { .Some(target.base_url.clone()) } else { .None },
+        token_redacted: if remote is .Some(target) { redact_optional(target.token) } else { .None },
+        reachable: probe.reachable,
+        service: probe.service.clone(),
+        version: probe.version.clone(),
+        auth_ok: probe.auth_ok,
+        error: probe.error.clone(),
+    }
+    if json_mode {
+        std.sys.Stdio.write_out("${pretty_json(std.json.encode(report))}\n")?
+        return 0
+    }
+    let out = "Config: ${report.config_path ?? "none"}\n"
+    if report.url is .Some(url) {
+        out.push("Remote: $url (from ${report.source})\n")
+        out.push("Token: ${report.token_redacted ?? "not set"}\n")
+        let server = if report.reachable { " (${report.service ?? "unknown service"} ${report.version ?? "(no version)"})" } else { "" }
+        out.push("Reachable: ${report.reachable}$server\n")
+        out.push("Authenticated: ${report.auth_ok}\n")
+        if report.error is .Some(message) { out.push("Error: $message\n") }
+    } else {
+        out.push("Remote: $NOT_LOGGED_IN\n")
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}
+
+fn cmd_remote_env(args: Vec<str>, json_mode: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, RemoteError, ArgError } {
+    let .Some(choice) = configured_remote(args)? else {
+        fail RemoteError { message: "no remote is configured; run 'locust login --url <URL> --token-stdin'" }
+    }
+    let remote = open_remote(choice.url, choice.token, "")?
+    let show_token = has_flag(args, "--show-token")
+    let redacted = redact_optional(remote.token)
+    if json_mode {
+        std.sys.Stdio.write_out("${pretty_json(std.json.encode(RemoteEnvReport {
+            url: remote.base_url.clone(),
+            token_redacted: redacted,
+            token: if show_token && !remote.token.is_empty() { .Some(remote.token.clone()) } else { .None },
+        }))}\n")?
+        return 0
+    }
+    let out = "export LOCUST_URL=${shell_value(remote.base_url)}\n"
+    if redacted is .Some(hidden) {
+        out.push("export LOCUST_TOKEN=${if show_token { shell_value(remote.token) } else { hidden.clone() }}\n")
+    }
+    std.sys.Stdio.write_out(out)?
+    if redacted.is_some() && !show_token {
+        std.sys.Stdio.eprintln("locust: the token is redacted; pass --show-token to print a usable value")
+    }
+    0
+}
+
+fn cmd_remote_logout(json_mode: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, ArgError } {
+    let path = require_config_path()?
+    let removed = std.sys.Fs.exists(path)?
+    if removed { std.sys.Fs.remove(path)? }
+    if json_mode {
+        std.sys.Stdio.write_out("${pretty_json(std.json.encode(LogoutReport { ok: true, removed, config_path: path }))}\n")?
+    } else if removed {
+        std.sys.Stdio.write_out("Logged out; removed $path\n")?
+    } else {
+        std.sys.Stdio.write_out("Already logged out; $path does not exist\n")?
+    }
+    0
+}
+
+fn cmd_remote(args: Vec<str>, pos: Vec<str>, json_mode: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError, RemoteError, ArgError } {
+    let action = if pos.is_empty() { "status" } else { pos[0].clone() }
+    if action == "status" { return cmd_remote_status(args, json_mode)? }
+    if action == "env" { return cmd_remote_env(args, json_mode)? }
+    if action == "logout" { return cmd_remote_logout(json_mode)? }
+    fail ArgError { message: "usage: locust remote [status | env [--show-token] | logout] [--json]" }
+}

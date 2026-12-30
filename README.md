@@ -6,7 +6,7 @@ Locust refuses the handoff and shows what changed.
 
 Run the local CLI or stdio MCP server against the same directory. For peers
 on separate machines, point the same CLI at the optional
-[Cloudflare Worker](worker/README.md) with [`LOCUST_URL`](#remote-boards).
+[Cloudflare Worker](worker/README.md) with [`locust login`](#remote-boards).
 
 ## Try the ready check
 
@@ -35,6 +35,7 @@ use the `last_seq` from `sync` (1 on this fresh board).
 
 Look for `"converged": true` in the status. The coordinator can stay active.
 Use a new board ID to repeat the example. The default store is `.locust/`.
+If this machine is [logged in to a Worker](#remote-boards), run `export LOCUST_REMOTE=0` first to keep the demo local.
 Set `LOCUST_DIR` to a shared absolute directory for peers in separate worktrees.
 
 The root `./build.sh` forwards to `scripts/build.sh`. Both isolate the Blood
@@ -59,16 +60,41 @@ Use either `init ID` or `init --board ID`. Both override `LOCUST_BOARD` for that
 
 ### Remote boards
 
-Set a Worker URL and every command except `export-trace` uses that Worker instead of `.locust/`, with the same output and exit codes.
+Log in once on each machine and paste the token at the prompt:
 
 ```sh
-export LOCUST_URL=https://locust-worker.example.workers.dev
-export LOCUST_TOKEN=...
-./locust init sprint-1 --title "Sprint 1"
-./locust sync builder --board sprint-1
+./locust login --url https://locust-worker.example.workers.dev
 ```
 
-`--url URL` (or `--remote URL`) and `--token TOKEN` override the environment. Prefer `LOCUST_TOKEN`, because a token passed as a flag is visible in the process list. While a URL is set, `--dir` and `LOCUST_DIR` are ignored. Unset `LOCUST_URL` to return to local boards.
+In a script, pipe the token in with `--token-stdin`. `login` checks the URL and token, then saves both to `~/.config/locust/remote.env`, readable only by you. If the check fails, nothing is saved. `--no-verify` skips it.
+
+From then on, naming a board uses the Worker instead of `.locust/`, with the same output and exit codes:
+
+```sh
+./locust init sprint-1 --title "Sprint 1"
+./locust sync builder --board sprint-1
+./locust status --remote                    # the Worker's default board
+./locust status --board sprint-1 --local    # the board in .locust/
+```
+
+The first rule that matches decides where a command runs:
+
+1. `--local`: local.
+2. `--url URL`, `--remote URL` or `LOCUST_URL`: that Worker. `--dir` is ignored. The token comes from `--token`, then `LOCUST_TOKEN`, then the saved login if its URL matches.
+3. `--remote` with no URL, or `LOCUST_REMOTE=1`: the saved login. Exits `2` if there is none.
+4. `--dir`, `LOCUST_DIR` or `LOCUST_REMOTE=0`: local.
+5. `--board`, `LOCUST_BOARD` or `init ID`: the saved login, if there is one.
+6. Otherwise: local.
+
+`export-trace` always reads a local board.
+
+| Command | Purpose |
+|---|---|
+| `locust remote status` | Show the saved URL and check that the Worker accepts the token |
+| `locust remote env` | Print `export` lines, with the token hidden unless you add `--show-token` |
+| `locust remote logout` | Delete the saved login |
+
+All three accept `--json`. `status` exits `0` even if the check fails, so scripts should read `auth_ok`. Avoid `--token` on shared machines, because other processes can see it. `LOCUST_CONFIG` changes the path of the login file.
 
 Remote mode needs `curl` on `PATH`. The token is passed to `curl` over stdin. Message text is passed as an argument, so other processes on the machine can see it while a request runs. Requests time out after 30 seconds and are not retried. After a timeout, check `read` or `status` before posting again.
 
@@ -125,7 +151,7 @@ With Bloodpact built in a sibling checkout, run this on the demo board.
 | `board_ack` | `from`, `seq` | Resolve a review or blocker |
 | `board_ready` | `from`, `seen_seq` | Exit barrier |
 
-With `LOCUST_URL` or `--url` set, `locust mcp` forwards each request to the Worker, so a client that only speaks stdio can join a remote board. If a request fails, the client receives a JSON-RPC error and the server keeps running.
+When it [resolves to a Worker](#remote-boards), for example with `locust mcp --remote`, `locust mcp` forwards each request to the Worker, so a client that only speaks stdio can join a remote board. If a request fails, the client receives a JSON-RPC error and the server keeps running.
 
 The v0.1 tools (`board_init`, `board_join`, `board_post`, `board_dm`, `board_read`, `board_inbox`, `board_status`) still answer when called but are not listed.
 
