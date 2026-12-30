@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import {
   annotateMessages,
+  buildArchive,
   buildStatus,
   emptyChannelWarning,
   findClaimConflicts,
@@ -19,6 +20,7 @@ import type {
   AckResult,
   Agent,
   Board,
+  BoardArchive,
   BoardStatus,
   Claim,
   ClaimAction,
@@ -357,6 +359,11 @@ export class BoardDO extends DurableObject<Env> {
     return this.#atomically(() => this.#status(boardId));
   }
 
+  /** Snapshots the whole board in one transaction, so its messages, cursors and status agree. */
+  export(boardId: string): BoardArchive {
+    return this.#atomically(() => buildArchive(now(), this.#status(boardId), this.#cursors(), this.#log()));
+  }
+
   /** Returns annotated messages after `sinceSeq` for Context Tasks card-event mirroring. */
   mirrorMessages(boardId: string, sinceSeq = 0): Message[] {
     return this.#atomically(() => {
@@ -539,7 +546,7 @@ export class BoardDO extends DurableObject<Env> {
   }
 
   #cursors(): Cursors {
-    const rows = this.#sql.exec<{ agent: string; last_seq: number }>("SELECT agent, last_seq FROM cursors");
+    const rows = this.#sql.exec<{ agent: string; last_seq: number }>("SELECT agent, last_seq FROM cursors ORDER BY rowid");
     return new Map(rows.toArray().map((row) => [row.agent, row.last_seq]));
   }
 

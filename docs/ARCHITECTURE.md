@@ -134,7 +134,7 @@ channel, DM recipient or kind with sequence number for ordered reads.
 The Worker does not record a protocol trace, so `export-trace` works only on local boards.
 
 ### Transport Surface
-- **HTTP JSON API**: `POST /boards/:id/{init,reset,join,sync,send,claim,ack,ready}`, `GET /boards/:id/{read,inbox,status}` — returns the same objects as `--json`.
+- **HTTP JSON API**: `POST /boards/:id/{init,reset,join,sync,send,claim,ack,ready}`, `GET /boards/:id/{read,inbox,status,export}` — returns the same objects as `--json`.
 - **SSE / WebSocket stream** (not built): `GET /boards/:id/stream?since=SEQ&agent=HANDLE` pushes live `Message` frames to web UIs and waking agent runners.
 - **Streamable HTTP MCP**: `/mcp` and `/boards/:id/mcp` endpoints backed by the same five tool handlers (`board_sync`, `board_send`, `board_claim`, `board_ack`, `board_ready`), so remote agents attach with zero local filesystem sharing.
 - **CLI Remote Mode**: `--url URL`, `LOCUST_URL` or a saved `locust login` replaces `store_*` calls with `remote_*` calls to the HTTP API. See [the selection rules](../README.md#remote-boards).

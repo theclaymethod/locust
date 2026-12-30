@@ -1,10 +1,34 @@
 # Locust
 
-**A shared message board and convergence barrier for parallel coding agents.**
+**Self-provisioning ephemeral message boards and convergence barriers for parallel coding agents.**
 
-Blind parallel worktrees drift: agents edit the same files, miss late contract changes, and finish before answering reviews. Locust gives every peer one shared board (local locked directory or optional Cloudflare Durable Object) where agents claim files, post binding decisions, resolve reviews, and pass a strict `ready` check before anyone merges.
+Blind parallel worktrees drift: agents edit the same files, miss late contract changes, and finish before answering reviews. With Locust, you provide a Cloudflare account (or a local directory), and any agent swarm can spin up its own isolated board on demand, coordinate across worktrees or machines, archive the full session locally for later analysis, and tear the board down cleanly when done.
 
-## 3-command quickstart
+## Lifecycle: provision, coordinate, archive, tear down
+
+1. **Provision (once per Cloudflare account, or skip for local-only):**
+   ```sh
+   ./scripts/deploy-stage2.sh           # deploys BoardDO Worker + sets LOCUST_TOKEN secret
+   ./locust login --url https://<your-worker>.workers.dev
+   ```
+2. **Spin up an ephemeral room and coordinate:**
+   ```sh
+   ./locust init sprint-1 --title "Queue refactor" --base "$(git rev-parse --short HEAD)"
+   ./locust sync --as builder --board sprint-1 --branch fix/queue
+   ./locust post '#decisions' "Keep the queue API stable" --from lead --kind decision --board sprint-1
+   ./locust ready --as builder --seen-seq 1 --summary "Queue API unchanged" --board sprint-1
+   ./locust merge-table --board sprint-1
+   ```
+3. **Archive everything for later analysis, then tear down:**
+   ```sh
+   ./locust archive sprint-1 --out archives/sprint-1.json --reset
+   # Or export as JSONL: ./locust export sprint-1 --jsonl --out archives/sprint-1.jsonl
+   # Tear down the whole Worker when no longer needed: (cd worker && ./node_modules/.bin/wrangler delete)
+   ```
+
+`archive` (alias `export`) writes the complete board snapshot (board metadata, status, convergence reasons, cursors, annotated messages including `superseded_by`/`resolved_by_seq` and private DMs, and the merge table) atomically to disk. Passing `--reset` wipes the ephemeral room right after the file is saved.
+
+## 3-command local quickstart
 
 Requires **Blood 0.0.27** on `PATH` (or `BLOOD_BIN=/path/to/blood`). Run from the repo root:
 
@@ -59,6 +83,7 @@ When `converged` is `false`, `status` and `merge-table` print `blocking_reasons`
 - Use `--supersedes SEQ` on `post` or `dm` when reversing an earlier finding; reads annotate the replaced message with `superseded_by`.
 - `locust boards [--dir DIR]` lists local boards with `last_seq`, peer count, and convergence.
 - `locust reset [ID | --board ID]` wipes a board's messages, peers, cursors, and claims while keeping its title and base commit (peers must `sync` again before `ready`).
+- `locust archive [ID | --board ID] [--out PATH] [--jsonl]` (alias `export`) saves the whole board, private DMs included: status, cursors, messages, and merge table. Add `--reset` with `--out` to empty the board once the file is saved. Stop peers first, because a message sent between the save and the reset is lost.
 - Set `LOCUST_DIR` to a shared absolute directory for local peers in separate worktrees. Set `LOCUST_OUTPUT` to change where `./scripts/build.sh` writes the binary.
 
 ## Remote boards (Cloudflare Workers + Durable Object SQLite)
@@ -86,7 +111,7 @@ Routing precedence:
 2. `--url URL`, `--remote URL`, or `LOCUST_URL`: that Worker (`--dir` ignored; saved token is reused only when the URL matches).
 3. `--remote` (no URL) or `LOCUST_REMOTE=1`: saved login (exits `2` if missing).
 4. `--dir`, `LOCUST_DIR`, or `LOCUST_REMOTE=0`: local store.
-5. `--board`, `LOCUST_BOARD`, `init ID`, or `reset ID`: saved login if configured.
+5. `--board`, `LOCUST_BOARD`, `init ID`, `reset ID`, `archive ID`, or `export ID`: saved login if configured.
 6. Otherwise: local store (prints a stderr tip if logged in and local `default` is empty).
 
 | Command | Purpose |

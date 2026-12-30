@@ -1,6 +1,6 @@
 import type { BoardDO, Env, UnknownSeq } from "./board_do";
 import { isChannelKind, isValidId, isValidResolution, normalizeChannel, normalizeClaimPath } from "./model";
-import type { AckResult, Agent, Board, BoardStatus, ClaimResult, Draft, InboxResult } from "./model";
+import type { AckResult, Agent, Board, BoardArchive, BoardStatus, ClaimResult, Draft, InboxResult } from "./model";
 import type { Message, ReadResult, ReadyResult, SyncResult } from "./model";
 
 /** A caller mistake in a request field or tool argument. */
@@ -198,5 +198,9 @@ export class Operations {
 
   async status(): Promise<BoardStatus> {
     return this.stub.status(this.boardId);
+  }
+
+  async export(): Promise<BoardArchive> {
+    return this.stub.export(this.boardId);
   }
 }

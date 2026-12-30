@@ -13,7 +13,8 @@ For ready, use last_seq from your latest sync as --seen-seq.
 Remote boards, set up once per machine (paste the token at the prompt):
   locust login --url https://<your-worker>
 
-After login, naming a board (--board, LOCUST_BOARD, init ID or reset ID) uses the remote.
+After login, naming a board (--board, LOCUST_BOARD, or the ID given to init, reset,
+archive or export) uses the remote.
 --remote uses it for any command, and --local, --dir or LOCUST_DIR keeps boards local.
 --url URL (or --remote URL, or LOCUST_URL) picks a Worker directly and ignores --dir.
 Other processes can see --token in the argument list. Prefer --token-stdin or LOCUST_TOKEN.
@@ -38,6 +39,11 @@ Commands:
   join    <handle> [--model M] [--role R] [--branch NAME] [--commit SHA]
   read    <channel> [--since SEQ] [--thread ID]
   inbox   <handle> [--peek]
+  archive [ID | --board ID] [--out PATH] [--jsonl] [--reset] [--json]
+          Save the whole board, DMs included, as JSON, or as JSONL with one message per line.
+          Prints to stdout without --out. --reset needs --out and empties the board once saved
+  export  [ID | --board ID] [--out PATH] [--jsonl] [--reset] [--json]
+          Same as archive
   export-trace [--board ID] [--peer HANDLE] [--out PATH]
           Write a peer's protocol trace as NDJSON for bloodpact conform (local boards only)
   mcp     [--dir DIR | --url URL] [--board ID]
@@ -120,15 +126,25 @@ fn is_switch(flag_name: str) -> bool {
     flag_name == "--json" || flag_name == "--peek" || flag_name == "--release"
         || flag_name == "--include-superseded" || flag_name == "--local" || flag_name == "--remote"
         || flag_name == "--token-stdin" || flag_name == "--no-verify" || flag_name == "--show-token"
+        || flag_name == "--jsonl" || flag_name == "--reset"
 }
 
 fn takes_handle(cmd: str) -> bool {
     cmd == "sync" || cmd == "ready" || cmd == "join" || cmd == "inbox"
 }
 
+fn is_archive(cmd: str) -> bool {
+    cmd == "archive" || cmd == "export"
+}
+
+/// Commands that take the board ID as their positional argument.
+fn takes_board_id(cmd: str) -> bool {
+    cmd == "init" || cmd == "reset" || is_archive(cmd)
+}
+
 /// Commands that read or write a board someone is already using, unlike `init` and `reset`.
 fn uses_board(cmd: str) -> bool {
-    takes_handle(cmd) || cmd == "status" || cmd == "merge-table" || cmd == "read"
+    takes_handle(cmd) || is_archive(cmd) || cmd == "status" || cmd == "merge-table" || cmd == "read"
         || cmd == "post" || cmd == "dm" || cmd == "claim" || cmd == "ack"
 }
 
@@ -426,16 +442,67 @@ fn cmd_boards(root_dir: str, json_mode: bool) -> u8
     0
 }
 
+fn out_flag(args: Vec<str>) -> Option<str> fails { ArgError } {
+    let out = opt_value(args, "--out")
+    if (out ?? "").is_empty() && (out.is_some() || has_flag(args, "--out")) {
+        fail ArgError { message: "--out needs a value" }
+    }
+    out
+}
+
+fn cmd_archive(args: Vec<str>, cmd: str, root_dir: str, board_id: str, remote: Option<Remote>, json_mode: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, RemoteError, ArgError } {
+    let out = out_flag(args)?
+    let resets = has_flag(args, "--reset")
+    if resets && out.is_none() {
+        fail ArgError { message: "$cmd: --reset requires --out PATH so the archive is saved before resetting" }
+    }
+    let jsonl = has_flag(args, "--jsonl")
+    let archive = if remote is .Some(target) { remote_export(target)? } else { store_export(root_dir, board_id)? }
+    let payload = if jsonl { archive_jsonl(archive) } else { "${pretty_json(std.json.encode(archive))}\n" }
+    let .Some(path) = out else {
+        std.sys.Stdio.write_out(payload)?
+        return 0
+    }
+    let parent = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+    std.sys.Fs.write_atomic(path, payload)?
+    if resets {
+        let _ = if remote is .Some(target) {
+            remote_reset(target, .None, .None)?
+        } else {
+            store_reset(root_dir, board_id, .None, .None)?
+        }
+    }
+    let message_count = archive.messages.len()
+    let peer_count = archive.merge_table.len()
+    let converged = archive.status.converged
+    if json_mode {
+        let summary = ArchiveSummary {
+            ok: true,
+            board_id: board_id.clone(),
+            out: path.clone(),
+            format: if jsonl { "jsonl" } else { "json" },
+            message_count,
+            peer_count,
+            converged,
+            reset: resets,
+        }
+        std.sys.Stdio.write_out("${pretty_json(std.json.encode(summary))}\n")?
+        return 0
+    }
+    let ending = if resets { " and reset board" } else { "" }
+    std.sys.Stdio.write_out("Archived board '$board_id' ($message_count messages, $peer_count peers, converged=$converged) to $path$ending\n")?
+    0
+}
+
 fn cmd_export_trace(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str) -> u8
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ArgError } {
     if !pos.is_empty() { fail ArgError { message: "usage: locust export-trace [--board ID] [--peer HANDLE] [--out PATH]" } }
     let peer = opt_value(args, "--peer")
     if peer.is_none() && has_flag(args, "--peer") { fail ArgError { message: "--peer needs a value" } }
     if peer is .Some(handle) && !is_valid_id(handle) { fail ArgError { message: "invalid handle '$handle'" } }
-    let out = opt_value(args, "--out")
-    if (out ?? "").is_empty() && (out.is_some() || has_flag(args, "--out")) {
-        fail ArgError { message: "--out needs a value" }
-    }
+    let out = out_flag(args)?
     let res = store_export_trace(root_dir, board_id, peer)?
     let .Some(path) = out else {
         std.sys.Stdio.write_out(res.ndjson)?
@@ -496,7 +563,7 @@ fn dispatch(args: Vec<str>) -> u8
         refuse_remote(args, "boards: listing remote boards is not supported; a Worker only opens a board by its ID, so pass --board ID to status")?
         return cmd_boards(root_dir, json_mode)?
     }
-    let names_board = (cmd == "init" || cmd == "reset") && !pos.is_empty()
+    let names_board = takes_board_id(cmd) && !pos.is_empty()
     if names_board && opt_value(args, "--board").is_some() {
         fail ArgError { message: "$cmd: provide ID or --board ID only once" }
     }
@@ -529,6 +596,8 @@ fn dispatch(args: Vec<str>) -> u8
     if cmd == "claim" { return cmd_claim(args, pos, root_dir, board_id, remote, json_mode)? }
     if cmd == "ack" { return cmd_ack(args, pos, root_dir, board_id, remote, json_mode)? }
     if cmd == "ready" { return cmd_ready(args, pos, root_dir, board_id, remote, json_mode)? }
+
+    if is_archive(cmd) { return cmd_archive(args, cmd, root_dir, board_id, remote, json_mode)? }
 
     if cmd == "init" || cmd == "reset" {
         let title = opt_value(args, "--title")
@@ -674,8 +743,7 @@ fn dispatch(args: Vec<str>) -> u8
     if cmd == "merge-table" {
         let st = if remote is .Some(target) { remote_status(target)? } else { store_status(root_dir, board_id)? }
         let rows = Vec.new<str>()
-        for a in st.agents {
-            if is_coordinator(a.role) { continue }
+        for a in merge_rows(st) {
             if json_mode {
                 rows.push(std.json.encode(a))
             } else {

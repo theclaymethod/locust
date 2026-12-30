@@ -645,6 +645,17 @@ fn store_status(root_dir: str, board_id: str) -> BoardStatus
     load_status_unlocked(root_dir, board_id)?
 }
 
+/// Snapshots the whole board under one lock, so its messages, cursors and status agree.
+fn store_export(root_dir: str, board_id: str) -> BoardArchive
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let lock_fd = open_board_lock(root_dir, board_id)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let status = load_status_unlocked(root_dir, board_id)?
+    let cursors = read_array_unlocked<Cursor>(cursors_path(root_dir, board_id))?
+    let all = annotate_messages(read_lines_unlocked<Message>(events_path(root_dir, board_id))?)
+    build_archive(now_rfc3339(), status, cursors, all)
+}
+
 /// Checks for messages without creating the board.
 fn store_is_empty(root_dir: str, board_id: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     read_text_opt(events_path(root_dir, board_id))?.trim().is_empty()

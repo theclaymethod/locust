@@ -57,6 +57,8 @@ export type Draft = {
   commit?: string;
 };
 
+export type Cursor = { agent: string; last_seq: number };
+
 export type Cursors = ReadonlyMap<string, number>;
 
 export type Claim = { path: string; handle: string; note: string | null; ts: string };
@@ -186,6 +188,18 @@ export type BoardStatus = {
   blocking_reasons: string[];
 };
 
+/** A complete snapshot of one board. `merge_table` repeats the non-coordinator rows of `status.agents`. */
+export type BoardArchive = {
+  schema_version: number;
+  exported_at: string;
+  board: Board;
+  status: BoardStatus;
+  cursors: Cursor[];
+  messages: Message[];
+  merge_table: AgentStatus[];
+};
+
+const ARCHIVE_SCHEMA_VERSION = 1;
 const MAX_LISTED_MESSAGES = 5;
 const REVIEW_KINDS = ["review", "blocker"];
 /** Kinds a channel post may carry. `dm` needs a recipient and `ack` needs a target seq. */
@@ -438,6 +452,18 @@ export function buildStatus(board: Board, agents: Agent[], cursors: Cursors, log
     claim_conflicts: conflicts,
     converged: blockingReasons.length === 0,
     blocking_reasons: blockingReasons,
+  };
+}
+
+export function buildArchive(exportedAt: string, status: BoardStatus, cursors: Cursors, log: Log): BoardArchive {
+  return {
+    schema_version: ARCHIVE_SCHEMA_VERSION,
+    exported_at: exportedAt,
+    board: status.board,
+    status,
+    cursors: [...cursors].map(([agent, last_seq]) => ({ agent, last_seq })),
+    messages: [...log.messages],
+    merge_table: status.agents.filter((agent) => !isCoordinator(agent.role)),
   };
 }
 

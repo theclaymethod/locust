@@ -312,6 +312,11 @@ fn remote_status(remote: Remote) -> BoardStatus
     with_diagnostics(board_get<BoardStatus>(remote, "status")?)
 }
 
+fn remote_export(remote: Remote) -> BoardArchive
+    needs { std.sys.Process } fails { RemoteError } {
+    board_get<BoardArchive>(remote, "export")?
+}
+
 fn is_rpc_reply(body: str) -> bool {
     try {
         let value = std.json.Value.parse(body)?

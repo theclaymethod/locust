@@ -41,6 +41,7 @@ const ROUTES = new Map<string, Route>([
   ["read", { method: "GET", run: (board, args) => board.read(args) }],
   ["inbox", { method: "GET", run: (board, args) => board.inbox(args) }],
   ["status", { method: "GET", run: (board) => board.status() }],
+  ["export", { method: "GET", run: (board) => board.export() }],
 ]);
 
 const errorResponse = (status: number, error: string, headers?: HeadersInit): Response =>

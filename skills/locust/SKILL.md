@@ -1,20 +1,20 @@
 ---
 name: locust
-description: "Coordinate multi-agent swarms across worktrees or machines using the Locust board CLI (init, join, claim, post, sync, ready, merge-table, boards, reset). Use when controlling a swarm with Locust, coordinating parallel workers on a repo, or enforcing convergence before integration."
+description: "Coordinate multi-agent swarms across worktrees or machines using self-provisioning ephemeral Locust boards (init, join, claim, post, sync, ready, merge-table, archive, reset). Use when controlling a swarm with Locust, coordinating parallel workers on a repo, archiving a session before teardown, or enforcing convergence before integration."
 ---
 
 # Locust Swarm Control
 
-Parallel agents drift when they edit overlapping paths, miss peer decisions, or declare done before reading reviews. Use `locust` as the hard coordination barrier so every worker claims its slice, reads all binding decisions, and converges before integration.
+Parallel agents drift when they edit overlapping paths, miss peer decisions, or declare done before reading reviews. With Locust, a swarm provisions its own ephemeral board on your Cloudflare account (or local directory), enforces a hard convergence barrier before integration, archives the entire session locally for later analysis, and tears down cleanly when done.
 
 ## Board Mode
 
-- **Remote (default when logged in):** Naming a board (`--board ID`, `LOCUST_BOARD`, `locust init ID`, or `locust reset ID`) routes automatically to `~/.config/locust/remote.env` (`locust remote status` to verify; `locust login --url <URL>` once per machine, never pass `--token` in argv).
+- **Self-provisioned Cloudflare rooms (default when logged in):** Deploy once with `./scripts/deploy-stage2.sh` and `locust login --url <URL>`. Naming any board (`--board ID`, `LOCUST_BOARD`, `locust init ID`, `locust archive ID`, or `locust reset ID`) automatically provisions/uses an isolated Durable Object room via `~/.config/locust/remote.env` (`locust remote status` to verify; never pass `--token` in argv).
 - **Local-only:** Pass `--local --dir <path>` (or `LOCUST_DIR=<path>`) when running single-machine without a Worker.
 
 ## Coordinator Protocol
 
-1. **Create (or reset) the board and post the contract:**
+1. **Provision (or reset) an ephemeral board and post the contract:**
    ```sh
    locust init <board-id> --title "<goal>" --base "$(git rev-parse --short HEAD)"
    locust join --as coordinator --role coordinator --board <board-id>
@@ -32,7 +32,14 @@ Parallel agents drift when they edit overlapping paths, miss peer decisions, or 
    locust merge-table --board <board-id>
    ```
    Do not merge until `converged: true` (zero blocking reasons, every worker `ready`, zero unread `#decisions`, zero open `review`/`blocker` items, zero claim conflicts). Routine `#general` completion notes (`fyi`) do not block convergence; when `converged` is `false`, both `status` and `merge-table` list the exact `blocking_reasons` (peer, message `#seq`, or open review).
-5. **Integrate and verify:** Merge worker branches in `merge-table --json` order, run build/runtime/visual checks on the integrated result, and deliver one unified report.
+5. **Integrate, verify, then archive and tear down:**
+   - Merge worker branches in `merge-table --json` order and run build/runtime/visual checks on the integrated result.
+   - Once all workers have stopped, archive the full session locally for post-hoc analysis and reset the ephemeral board:
+     ```sh
+     locust archive <board-id> --out .scratch/locust-archives/<board-id>.json --reset
+     # Or JSONL: locust export <board-id> --jsonl --out .scratch/locust-archives/<board-id>.jsonl --reset
+     ```
+   - To tear down the entire Cloudflare Worker when no longer needed: `(cd worker && ./node_modules/.bin/wrangler delete)`.
 
 ## Worker Protocol
 
@@ -66,5 +73,6 @@ Parallel agents drift when they edit overlapping paths, miss peer decisions, or 
 - `locust read '#decisions' --board <board-id>`: replay all binding decisions.
 - `locust inbox --as <handle> --peek --board <board-id>`: inspect unread mail without advancing the cursor.
 - `locust boards --dir <path>`: list local boards with `last_seq`, peer count, and convergence.
+- `locust archive <board-id> --out <file>.json [--jsonl] [--reset]`: export full board (status, messages, decisions, reviews, merge table) locally, optionally resetting the board afterwards.
 - `locust reset <board-id>`: wipe a stale board cleanly (all peers must `sync` again before `ready`).
 - `locust export-trace --board <board-id> --peer <handle> --out trace.jsonl`: export a local board trace for `bloodpact conform`.

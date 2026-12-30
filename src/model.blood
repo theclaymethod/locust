@@ -226,6 +226,45 @@ struct BoardSummary {
     blocking_count: u64,
 }
 
+const ARCHIVE_SCHEMA_VERSION: u64 = 1
+
+/// A complete snapshot of one board. `merge_table` repeats the non-coordinator rows of
+/// `status.agents`.
+@derive(std.Json)
+struct BoardArchive {
+    schema_version: u64,
+    exported_at: str,
+    board: Board,
+    status: BoardStatus,
+    cursors: Vec<Cursor>,
+    messages: Vec<Message>,
+    merge_table: Vec<AgentStatus>,
+}
+
+/// First line of a JSONL archive; each later line is one `Message`.
+@derive(std.Json)
+struct ArchiveHeader {
+    schema_version: u64,
+    kind: str,
+    exported_at: str,
+    board: Board,
+    status: BoardStatus,
+    cursors: Vec<Cursor>,
+    merge_table: Vec<AgentStatus>,
+}
+
+@derive(std.Json)
+struct ArchiveSummary {
+    ok: bool,
+    board_id: str,
+    out: str,
+    format: str,
+    message_count: u64,
+    peer_count: u64,
+    converged: bool,
+    reset: bool,
+}
+
 const MAX_LISTED_MESSAGES: u64 = 5
 
 /// Kinds a channel post may carry. `dm` needs a recipient and `ack` needs a target seq.
@@ -600,6 +639,42 @@ fn build_status(board: Board, agents: Vec<Agent>, cursors: Vec<Cursor>, all: Vec
         converged: blocking_reasons.is_empty(),
         blocking_reasons,
     }
+}
+
+fn merge_rows(status: BoardStatus) -> Vec<AgentStatus> {
+    let rows = Vec.new<AgentStatus>()
+    for a in status.agents {
+        if !is_coordinator(a.role) { rows.push(a.clone()) }
+    }
+    rows
+}
+
+/// Expects messages already passed through `annotate_messages`.
+fn build_archive(exported_at: str, status: BoardStatus, cursors: Vec<Cursor>, all: Vec<Message>) -> BoardArchive {
+    BoardArchive {
+        schema_version: ARCHIVE_SCHEMA_VERSION,
+        exported_at: exported_at.clone(),
+        board: status.board.clone(),
+        status: status.clone(),
+        cursors: cursors.clone(),
+        messages: all.clone(),
+        merge_table: merge_rows(status),
+    }
+}
+
+fn archive_jsonl(archive: BoardArchive) -> str {
+    let header = std.json.encode(ArchiveHeader {
+        schema_version: archive.schema_version,
+        kind: "archive_header",
+        exported_at: archive.exported_at.clone(),
+        board: archive.board.clone(),
+        status: archive.status.clone(),
+        cursors: archive.cursors.clone(),
+        merge_table: archive.merge_table.clone(),
+    })
+    let out = "$header\n"
+    for msg in archive.messages { out.push("${std.json.encode(msg)}\n") }
+    out
 }
 
 /// Fills in the fields that a Worker older than this CLI leaves out of its status. Such a Worker

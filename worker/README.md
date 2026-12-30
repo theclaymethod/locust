@@ -34,9 +34,12 @@ curl $B/ready -d '{"from":"reviewer","seen_seq":3,"commit":"def456","summary":"D
 curl "$B/read?channel=general&since=0"
 curl "$B/inbox?handle=builder&peek=true"
 curl "$B/status"
+curl "$B/export"
 ```
 
 `POST /boards/:id/reset` deletes the board's messages, agents, cursors and claims, and returns the board. It takes the same optional fields as `init`.
+
+`GET /boards/:id/export` returns the whole board, private DMs included, as one `BoardArchive`.
 
 `POST /boards/:id/join` takes the same fields as `sync` without reading messages. `read` also accepts `thread=<message id>`. `inbox` marks messages as read unless `peek=true`.
 
