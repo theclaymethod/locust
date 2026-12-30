@@ -1,11 +1,14 @@
 namespace locust
 
 const HELP: str = r#"usage: locust <command> [args] [--dir DIR] [--board ID] [--json]
+       locust <command> [args] --url URL [--token TOKEN] [--board ID] [--json]
 
 Use --help for this guide or --version for the installed version.
 Board IDs and handles take 1–64 ASCII letters, digits, underscores or hyphens.
 Use --peek with sync or inbox to leave the read cursor unchanged.
 For ready, use last_seq from your latest sync as --seen-seq.
+With --url (or --remote), commands use a deployed Locust Worker and ignore --dir.
+Prefer LOCUST_TOKEN to --token, which other processes can see in the argument list.
 
 Commands:
   init    [ID | --board ID] [--title TEXT] [--base SHA]
@@ -24,18 +27,21 @@ Commands:
   read    <channel> [--since SEQ] [--thread ID]
   inbox   <handle> [--peek]
   export-trace [--board ID] [--peer HANDLE] [--out PATH]
-          Write a peer's protocol trace as NDJSON for bloodpact conform
-  mcp     [--dir DIR] [--board ID]
+          Write a peer's protocol trace as NDJSON for bloodpact conform (local boards only)
+  mcp     [--dir DIR | --url URL] [--board ID]
+          Serve MCP over stdio. With a URL, forward each request to the Worker
 
 Exit codes:
   0  success
-  1  storage error, or a seq that is not on the board
-  2  usage error
+  1  storage or remote error, or a seq that is not on the board
+  2  usage error, or a request the remote rejected as invalid
   3  ready refused: unread messages or open reviews need the handle
 
 Environment:
   LOCUST_DIR    Default storage directory (fallback: .locust)
   LOCUST_BOARD  Default board ID (fallback: default)
+  LOCUST_URL    Worker URL. When unset or empty, boards are local
+  LOCUST_TOKEN  Bearer token for the Worker
 "#
 
 pub fn main() -> u8 {
@@ -55,6 +61,10 @@ pub fn main() -> u8 {
             ArgError { message } => {
                 std.sys.Stdio.eprintln("locust: $message")
                 2
+            },
+            RemoteError { message, exit_code } => {
+                std.sys.Stdio.eprintln("locust: $message")
+                exit_code
             },
             UnknownSeq { seq } => {
                 std.sys.Stdio.eprintln("locust: seq #$seq is not on this board")
@@ -80,6 +90,7 @@ fn takes_value(flag_name: str) -> bool {
         || flag_name == "--commit" || flag_name == "--summary" || flag_name == "--seen-seq"
         || flag_name == "--branch" || flag_name == "--peer" || flag_name == "--out"
         || flag_name == "--supersedes" || flag_name == "--reply-to"
+        || flag_name == "--url" || flag_name == "--remote" || flag_name == "--token"
 }
 
 fn opt_value(args: Vec<str>, long: str) -> Option<str> {
@@ -179,6 +190,25 @@ fn resolve_board(args: Vec<str>) -> str needs { std.sys.Env } {
     "default"
 }
 
+fn first_non_empty(candidates: Vec<Option<str>>) -> Option<str> {
+    for candidate in candidates {
+        if candidate is .Some(text) {
+            if !text.trim().is_empty() { return .Some(text.clone()) }
+        }
+    }
+    .None
+}
+
+/// `None` keeps every command on the local store.
+fn resolve_remote(args: Vec<str>, board_id: str) -> Option<Remote>
+    needs { std.sys.Env } fails { ArgError } {
+    let .Some(url) = first_non_empty([opt_value(args, "--url"), opt_value(args, "--remote"), std.sys.Env.var("LOCUST_URL")]) else {
+        return .None
+    }
+    let token = first_non_empty([opt_value(args, "--token"), std.sys.Env.var("LOCUST_TOKEN")]) ?? ""
+    .Some(open_remote(url, token, board_id)?)
+}
+
 fn message_lines(heading: str, msgs: Vec<Message>) -> str {
     if msgs.is_empty() { return "" }
     let out = "$heading (${msgs.len()}):\n"
@@ -212,22 +242,22 @@ fn revision_tags(branch: Option<str>, commit: Option<str>) -> str {
     tags
 }
 
-fn cmd_sync(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_mode: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, ArgError } {
+fn cmd_sync(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, remote: Option<Remote>, json_mode: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, RemoteError, ArgError } {
     let handle = handle_operand(pos, "locust sync <handle> [--model M] [--role R] [--branch NAME] [--commit SHA] [--peek] [--include-superseded]")?
-    let res = store_sync(
-        root_dir,
-        board_id,
-        handle,
-        AgentPatch {
-            model: opt_value(args, "--model"),
-            role: opt_value(args, "--role"),
-            branch: opt_value(args, "--branch"),
-            commit: opt_value(args, "--commit"),
-        },
-        has_flag(args, "--peek"),
-        has_flag(args, "--include-superseded"),
-    )?
+    let patch = AgentPatch {
+        model: opt_value(args, "--model"),
+        role: opt_value(args, "--role"),
+        branch: opt_value(args, "--branch"),
+        commit: opt_value(args, "--commit"),
+    }
+    let peek = has_flag(args, "--peek")
+    let include_superseded = has_flag(args, "--include-superseded")
+    let res = if remote is .Some(target) {
+        remote_sync(target, handle, patch, peek, include_superseded)?
+    } else {
+        store_sync(root_dir, board_id, handle, patch, peek, include_superseded)?
+    }
     if json_mode {
         std.sys.Stdio.write_out("${pretty_json(std.json.encode(res))}\n")?
         return 0
@@ -249,14 +279,20 @@ fn cmd_sync(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_mo
     0
 }
 
-fn cmd_claim(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_mode: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, ArgError } {
+fn cmd_claim(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, remote: Option<Remote>, json_mode: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, RemoteError, ArgError } {
     if pos.is_empty() {
         fail ArgError { message: "usage: locust claim <path...> --from <handle> [--release] [--note TEXT]" }
     }
     let from = from_flag(args, "claim")?
     check_claim_paths(pos)?
-    let res = store_claim(root_dir, board_id, from, pos, has_flag(args, "--release"), opt_value(args, "--note"))?
+    let release = has_flag(args, "--release")
+    let note = opt_value(args, "--note")
+    let res = if remote is .Some(target) {
+        remote_claim(target, from, pos, release, note)?
+    } else {
+        store_claim(root_dir, board_id, from, pos, release, note)?
+    }
     if json_mode {
         std.sys.Stdio.write_out("${pretty_json(std.json.encode(res))}\n")?
         return 0
@@ -268,8 +304,8 @@ fn cmd_claim(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_m
     0
 }
 
-fn cmd_ack(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_mode: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, ArgError, UnknownSeq } {
+fn cmd_ack(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, remote: Option<Remote>, json_mode: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, RemoteError, ArgError, UnknownSeq } {
     if pos.is_empty() {
         fail ArgError { message: "usage: locust ack <seq> --from <handle> [--resolution accepted|fixed|withdrawn|wontfix] [--commit SHA] [--note TEXT]" }
     }
@@ -277,7 +313,13 @@ fn cmd_ack(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_mod
     let from = from_flag(args, "ack")?
     let resolution = opt_value(args, "--resolution") ?? "accepted"
     check_resolution(resolution)?
-    let res = store_ack(root_dir, board_id, seq, from, resolution, opt_value(args, "--commit"), opt_value(args, "--note"))?
+    let commit = opt_value(args, "--commit")
+    let note = opt_value(args, "--note")
+    let res = if remote is .Some(target) {
+        remote_ack(target, seq, from, resolution, commit, note)?
+    } else {
+        store_ack(root_dir, board_id, seq, from, resolution, commit, note)?
+    }
     if json_mode {
         std.sys.Stdio.write_out("${pretty_json(std.json.encode(res))}\n")?
     } else {
@@ -286,17 +328,22 @@ fn cmd_ack(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_mod
     0
 }
 
-fn cmd_ready(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, json_mode: bool) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, ArgError } {
+fn cmd_ready(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str, remote: Option<Remote>, json_mode: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, RemoteError, ArgError } {
     let handle = handle_operand(pos, "locust ready <handle> --seen-seq SEQ [--branch NAME] [--commit SHA] [--summary TEXT]")?
     let .Some(seen_seq) = opt_seq(args, "--seen-seq")? else {
         fail ArgError { message: "ready: --seen-seq SEQ is required" }
     }
-    let res = store_ready(root_dir, board_id, handle, seen_seq, AgentPatch {
+    let patch = AgentPatch {
         branch: opt_value(args, "--branch"),
         commit: opt_value(args, "--commit"),
         summary: opt_value(args, "--summary"),
-    })?
+    }
+    let res = if remote is .Some(target) {
+        remote_ready(target, handle, seen_seq, patch)?
+    } else {
+        store_ready(root_dir, board_id, handle, seen_seq, patch)?
+    }
     let exit_code: u8 = if res.ok { 0 } else { 3 }
     if json_mode {
         std.sys.Stdio.write_out("${pretty_json(std.json.encode(res))}\n")?
@@ -336,7 +383,7 @@ fn cmd_export_trace(args: Vec<str>, pos: Vec<str>, root_dir: str, board_id: str)
 }
 
 fn dispatch(args: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed, ArgError, UnknownSeq } {
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, RemoteError, std.Malformed, ArgError, UnknownSeq } {
     let cmd = args[0].clone()
     if (args.len() == 2 && args[1] == "--help") || cmd == "help" || cmd == "-h" || cmd == "--help" {
         std.sys.Stdio.write_out(HELP)?
@@ -382,19 +429,29 @@ fn dispatch(args: Vec<str>) -> u8
     }
     let json_mode = has_flag(args, "--json")
 
+    let remote = resolve_remote(args, board_id)?
+
     if cmd == "mcp" {
-        return run_mcp(root_dir, board_id)?
+        return run_mcp(root_dir, board_id, remote)?
     }
 
-    if cmd == "sync" { return cmd_sync(args, pos, root_dir, board_id, json_mode)? }
-    if cmd == "claim" { return cmd_claim(args, pos, root_dir, board_id, json_mode)? }
-    if cmd == "ack" { return cmd_ack(args, pos, root_dir, board_id, json_mode)? }
-    if cmd == "ready" { return cmd_ready(args, pos, root_dir, board_id, json_mode)? }
+    if cmd == "sync" { return cmd_sync(args, pos, root_dir, board_id, remote, json_mode)? }
+    if cmd == "claim" { return cmd_claim(args, pos, root_dir, board_id, remote, json_mode)? }
+    if cmd == "ack" { return cmd_ack(args, pos, root_dir, board_id, remote, json_mode)? }
+    if cmd == "ready" { return cmd_ready(args, pos, root_dir, board_id, remote, json_mode)? }
+    if cmd == "export-trace" && remote.is_some() {
+        fail ArgError { message: "export-trace is only supported on local boards" }
+    }
     if cmd == "export-trace" { return cmd_export_trace(args, pos, root_dir, board_id)? }
 
     if cmd == "init" {
         let title = opt_value(args, "--title")
-        let board = store_init(root_dir, board_id, title, opt_value(args, "--base"))?
+        let base_commit = opt_value(args, "--base")
+        let board = if remote is .Some(target) {
+            remote_init(target, title, base_commit)?
+        } else {
+            store_init(root_dir, board_id, title, base_commit)?
+        }
         if json_mode {
             std.sys.Stdio.write_out("${pretty_json(std.json.encode(board))}\n")?
         } else {
@@ -414,13 +471,18 @@ fn dispatch(args: Vec<str>) -> u8
             std.sys.Stdio.eprintln("locust: invalid handle '$handle'")
             return 2
         }
-        let agent = store_join(root_dir, board_id, handle, AgentPatch {
+        let patch = AgentPatch {
             model: .Some(opt_value(args, "--model") ?? "unknown"),
             role: .Some(opt_value(args, "--role") ?? "peer"),
             branch: opt_value(args, "--branch"),
             commit: opt_value(args, "--commit"),
-        })?
-        if read_text_opt(std.path.join(board_dir(root_dir, board_id), ".init-state"))? == "implicit" {
+        }
+        let agent = if remote is .Some(target) {
+            remote_join(target, handle, patch)?
+        } else {
+            store_join(root_dir, board_id, handle, patch)?
+        }
+        if remote.is_none() && read_text_opt(std.path.join(board_dir(root_dir, board_id), ".init-state"))? == "implicit" {
             std.sys.Stdio.eprintln("locust: warning: board '$board_id' was auto-created. Run locust init $board_id to initialize it.")
         }
         if json_mode {
@@ -456,7 +518,7 @@ fn dispatch(args: Vec<str>) -> u8
             return 2
         }
         let thread_id = opt_value(args, "--thread")
-        let msg = store_send(root_dir, board_id, Draft {
+        let draft = Draft {
             channel,
             dm_to: if dm { .Some(pos[0].clone()) } else { .None },
             thread_id,
@@ -465,7 +527,12 @@ fn dispatch(args: Vec<str>) -> u8
             body,
             reply_to: opt_seq(args, "--reply-to")?,
             supersedes: opt_seq(args, "--supersedes")?,
-        })?
+        }
+        let msg = if remote is .Some(target) {
+            remote_send(target, draft)?
+        } else {
+            store_send(root_dir, board_id, draft)?
+        }
         if json_mode {
             std.sys.Stdio.write_out("${pretty_json(std.json.encode(msg))}\n")?
         } else {
@@ -483,7 +550,11 @@ fn dispatch(args: Vec<str>) -> u8
         if channel.is_empty() { fail ArgError { message: "read: empty channel" } }
         let since = opt_seq(args, "--since")? ?? 0
         let thread_id = opt_value(args, "--thread")
-        let res = store_read(root_dir, board_id, channel, since, thread_id)?
+        let res = if remote is .Some(target) {
+            remote_read(target, channel, since, thread_id)?
+        } else {
+            store_read(root_dir, board_id, channel, since, thread_id)?
+        }
         if json_mode {
             std.sys.Stdio.write_out("${pretty_json(std.json.encode(res))}\n")?
         } else if res.messages.is_empty() {
@@ -506,7 +577,11 @@ fn dispatch(args: Vec<str>) -> u8
         }
         let handle = handle_operand(pos, "locust inbox <handle> [--peek]")?
         let peek = has_flag(args, "--peek")
-        let res = store_inbox(root_dir, board_id, handle, peek)?
+        let res = if remote is .Some(target) {
+            remote_inbox(target, handle, peek)?
+        } else {
+            store_inbox(root_dir, board_id, handle, peek)?
+        }
         if json_mode {
             std.sys.Stdio.write_out("${pretty_json(std.json.encode(res))}\n")?
         } else if res.messages.is_empty() {
@@ -522,7 +597,7 @@ fn dispatch(args: Vec<str>) -> u8
     }
 
     if cmd == "merge-table" {
-        let st = store_status(root_dir, board_id)?
+        let st = if remote is .Some(target) { remote_status(target)? } else { store_status(root_dir, board_id)? }
         let rows = Vec.new<str>()
         for a in st.agents {
             if is_coordinator(a.role) { continue }
@@ -542,7 +617,7 @@ fn dispatch(args: Vec<str>) -> u8
     }
 
     if cmd == "status" {
-        let st = store_status(root_dir, board_id)?
+        let st = if remote is .Some(target) { remote_status(target)? } else { store_status(root_dir, board_id)? }
         if json_mode {
             std.sys.Stdio.write_out("${pretty_json(std.json.encode(st))}\n")?
         } else {

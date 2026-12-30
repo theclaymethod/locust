@@ -12,7 +12,7 @@ Without a shared board, parallel agents edit the same files, miss late reversals
 Pin the shared base commit and join with role `coordinator` (coordinators do not block `converged: true` unless an open review explicitly targets them):
 
 ```sh
-export LOCUST_DIR=.scratch/locust-board   # or use Stage 2 URL + LOCUST_TOKEN
+export LOCUST_DIR=.scratch/locust-board   # or set LOCUST_URL + LOCUST_TOKEN for a Stage 2 Worker
 export LOCUST_BOARD=sprint-1
 
 locust init --title "<goal>" --base "$(git rev-parse --short HEAD)"

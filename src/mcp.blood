@@ -2,7 +2,7 @@ namespace locust
 
 // Minimal stdio JSON-RPC 2.0 MCP server (`locust mcp`).
 // Speaks newline-delimited JSON-RPC over stdin/stdout so Claude, Codex, and Gemini
-// harnesses can attach directly to a local Locust board.
+// harnesses can attach directly to a local Locust board, or through it to a remote one.
 
 const MCP_INIT_RESULT: str = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"locust\",\"version\":\"0.3.0\"}}"
 
@@ -277,8 +277,14 @@ fn handle_mcp_line(root_dir: str, default_board: str, line: str) -> Option<str>
     .Some(rpc_err_json(id_json, -32601, "Method not found: $method"))
 }
 
-fn run_mcp(root_dir: str, default_board: str) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+fn answer_mcp_line(root_dir: str, default_board: str, remote: Option<Remote>, line: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    if remote is .Some(target) { return forward_mcp_line(target, line) }
+    handle_mcp_line(root_dir, default_board, line)
+}
+
+fn run_mcp(root_dir: str, default_board: str, remote: Option<Remote>) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let pending = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.new()
     loop {
@@ -308,7 +314,7 @@ fn run_mcp(root_dir: str, default_board: str) -> u8
                 }
                 pending = rest
                 let line = try { line_bytes.to_str()? } catch { std.Malformed { .. } => "" }
-                if handle_mcp_line(root_dir, default_board, line) is .Some(reply) {
+                if answer_mcp_line(root_dir, default_board, remote, line) is .Some(reply) {
                     std.sys.Stdio.write_out("$reply\n")?
                 }
             } else {
@@ -319,7 +325,7 @@ fn run_mcp(root_dir: str, default_board: str) -> u8
     // Flush any trailing line without final newline on EOF.
     if !pending.is_empty() {
         let line = try { pending.to_str()? } catch { std.Malformed { .. } => "" }
-        if handle_mcp_line(root_dir, default_board, line) is .Some(reply) {
+        if answer_mcp_line(root_dir, default_board, remote, line) is .Some(reply) {
             std.sys.Stdio.write_out("$reply\n")?
         }
     }

@@ -1,0 +1,345 @@
+namespace locust
+
+// Stage 2 adapter: each `remote_*` call mirrors a `store_*` call over the Worker's REST API and
+// decodes the same model structs, so callers format local and remote results identically.
+
+/// A deployed board. `base_url` has no trailing slash and `board_id` is already validated,
+/// so it needs no URL encoding.
+struct Remote {
+    base_url: str,
+    token: str,
+    board_id: str,
+}
+
+/// `exit_code` is 2 when the server rejected the request as malformed, otherwise 1.
+struct RemoteError {
+    message: str,
+    exit_code: u8 = 1,
+}
+
+struct HttpReply {
+    status: u64,
+    body: str,
+}
+
+@derive(std.Json)
+struct RemoteInit {
+    title: Option<str>,
+    base_commit: Option<str>,
+}
+
+@derive(std.Json)
+struct RemoteJoin {
+    handle: str,
+    model: Option<str>,
+    role: Option<str>,
+    branch: Option<str>,
+    commit: Option<str>,
+}
+
+@derive(std.Json)
+struct RemoteSync {
+    handle: str,
+    model: Option<str>,
+    role: Option<str>,
+    branch: Option<str>,
+    commit: Option<str>,
+    peek: bool,
+    include_superseded: bool,
+}
+
+@derive(std.Json)
+struct RemoteSend {
+    from: str,
+    channel: str,
+    to: Option<str>,
+    kind: str,
+    body: str,
+    thread_id: Option<str>,
+    mentions: Vec<str>,
+    reply_to: Option<u64>,
+    supersedes: Option<u64>,
+}
+
+@derive(std.Json)
+struct RemoteClaim {
+    from: str,
+    paths: Vec<str>,
+    action: str,
+    note: Option<str>,
+}
+
+@derive(std.Json)
+struct RemoteAck {
+    from: str,
+    seq: u64,
+    resolution: str,
+    commit: Option<str>,
+    note: Option<str>,
+}
+
+@derive(std.Json)
+struct RemoteReady {
+    from: str,
+    seen_seq: u64,
+    branch: Option<str>,
+    commit: Option<str>,
+    summary: Option<str>,
+}
+
+fn open_remote(raw_url: str, token: str, board_id: str) -> Remote fails { ArgError } {
+    let base_url = raw_url.trim()
+    while base_url.ends_with("/") {
+        base_url = base_url[0..base_url.len() - 1].clone()
+    }
+    if !base_url.starts_with("https://") && !base_url.starts_with("http://") {
+        fail ArgError { message: "invalid remote URL '$raw_url' (expected https://... or http://...)" }
+    }
+    let bytes: [u8] = token
+    for i in 0..bytes.len() {
+        if bytes[i] <= ' ' || bytes[i] == 127 {
+            fail ArgError { message: "the remote token contains whitespace or control characters" }
+        }
+    }
+    Remote { base_url, token: token.clone(), board_id: board_id.clone() }
+}
+
+fn url_encode(raw: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, raw, std.enc.PercentSet.Component)
+    out
+}
+
+/// curl reads the token from stdin (`-K -`), so it never appears in argv or on disk.
+fn run_curl(remote: Remote, method: str, url: str, json_body: Option<str>) -> std.sys.Output
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("curl")
+    for arg in ["-sS", "--max-time", "30", "-X", method.clone(), "-K", "-", "-w", "\n%{http_code}"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    if json_body is .Some(body) {
+        for arg in ["-H", "Content-Type: application/json", "--data-raw", body.clone()] {
+            std.sys.arg(mut cmd, arg)
+        }
+    }
+    std.sys.arg(mut cmd, url)
+
+    let child = std.sys.spawn_stdin(cmd)?
+    if !remote.token.is_empty() {
+        let escaped = remote.token.replace("\\", "\\\\").replace("\"", "\\\"")
+        let write_error: Option<std.sys.IoError> = try {
+            child.write_all("header = \"Authorization: Bearer $escaped\"\n")?
+            .None
+        } catch {
+            error => .Some(error)
+        }
+        if write_error is .Some(error) {
+            child.abort()
+            fail error
+        }
+    }
+    child.close_stdin()
+    child.close()?
+}
+
+fn http_request(remote: Remote, method: str, path: str, json_body: Option<str>) -> HttpReply
+    needs { std.sys.Process } fails { RemoteError } {
+    let out = try {
+        run_curl(remote, method, "${remote.base_url}$path", json_body)?
+    } catch {
+        std.sys.IoError { path, kind } => fail RemoteError { message: "remote request failed: $path: $kind" }
+    }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) {
+        let detail = out.stderr.trim()
+        fail RemoteError { message: "remote request failed: ${if detail.is_empty() { "curl did not finish" } else { detail }}" }
+    }
+    try {
+        let split = std.text.rfind(out.stdout, "\n")?
+        HttpReply {
+            status: std.num.parse_u64(out.stdout[split + 1..out.stdout.len()].trim())?,
+            body: out.stdout[0..split].clone(),
+        }
+    } catch {
+        _ => fail RemoteError { message: "remote request failed: curl reported no HTTP status" }
+    }
+}
+
+fn is_success(status: u64) -> bool {
+    status >= 200 && status < 300
+}
+
+fn status_error(reply: HttpReply) -> RemoteError {
+    let detail = try {
+        json_str(std.json.Value.parse(reply.body)?, "error") ?? "no error detail"
+    } catch {
+        std.json.Bad { .. } => "no error detail"
+    }
+    RemoteError {
+        message: "remote error (HTTP ${reply.status}): $detail",
+        exit_code: if reply.status == 400 { 2 } else { 1 },
+    }
+}
+
+fn decode_reply<T: std.Json>(reply: HttpReply) -> T fails { RemoteError } {
+    try {
+        std.json.decode<T>(reply.body)?
+    } catch {
+        std.json.Bad { .. } => fail RemoteError {
+            message: "remote error (HTTP ${reply.status}): the response is not the expected Locust JSON",
+        }
+    }
+}
+
+fn board_get<T: std.Json>(remote: Remote, action: str) -> T
+    needs { std.sys.Process } fails { RemoteError } {
+    let reply = http_request(remote, "GET", "/boards/${remote.board_id}/$action", .None)?
+    if !is_success(reply.status) { fail status_error(reply) }
+    decode_reply<T>(reply)?
+}
+
+fn board_post<T: std.Json>(remote: Remote, action: str, json_body: str) -> T
+    needs { std.sys.Process } fails { RemoteError } {
+    let reply = http_request(remote, "POST", "/boards/${remote.board_id}/$action", .Some(json_body.clone()))?
+    if !is_success(reply.status) { fail status_error(reply) }
+    decode_reply<T>(reply)?
+}
+
+fn remote_init(remote: Remote, title: Option<str>, base_commit: Option<str>) -> Board
+    needs { std.sys.Process } fails { RemoteError } {
+    board_post<Board>(remote, "init", std.json.encode(RemoteInit {
+        title: title.clone(),
+        base_commit: base_commit.clone(),
+    }))?
+}
+
+fn remote_join(remote: Remote, handle: str, patch: AgentPatch) -> Agent
+    needs { std.sys.Process } fails { RemoteError } {
+    board_post<Agent>(remote, "join", std.json.encode(RemoteJoin {
+        handle: handle.clone(),
+        model: patch.model.clone(),
+        role: patch.role.clone(),
+        branch: patch.branch.clone(),
+        commit: patch.commit.clone(),
+    }))?
+}
+
+fn remote_sync(remote: Remote, handle: str, patch: AgentPatch, peek: bool, include_superseded: bool) -> SyncResult
+    needs { std.sys.Process } fails { RemoteError } {
+    board_post<SyncResult>(remote, "sync", std.json.encode(RemoteSync {
+        handle: handle.clone(),
+        model: patch.model.clone(),
+        role: patch.role.clone(),
+        branch: patch.branch.clone(),
+        commit: patch.commit.clone(),
+        peek,
+        include_superseded,
+    }))?
+}
+
+fn remote_send(remote: Remote, draft: Draft) -> Message
+    needs { std.sys.Process } fails { RemoteError } {
+    board_post<Message>(remote, "send", std.json.encode(RemoteSend {
+        from: draft.from.clone(),
+        channel: draft.channel.clone(),
+        to: draft.dm_to.clone(),
+        kind: draft.kind.clone(),
+        body: draft.body.clone(),
+        thread_id: draft.thread_id.clone(),
+        mentions: draft.mentions.clone(),
+        reply_to: draft.reply_to,
+        supersedes: draft.supersedes,
+    }))?
+}
+
+fn remote_claim(remote: Remote, from: str, paths: Vec<str>, release: bool, note: Option<str>) -> ClaimResult
+    needs { std.sys.Process } fails { RemoteError } {
+    board_post<ClaimResult>(remote, "claim", std.json.encode(RemoteClaim {
+        from: from.clone(),
+        paths: paths.clone(),
+        action: if release { "release" } else { "claim" },
+        note: note.clone(),
+    }))?
+}
+
+fn remote_ack(remote: Remote, seq: u64, from: str, resolution: str, commit: Option<str>, note: Option<str>) -> AckResult
+    needs { std.sys.Process } fails { RemoteError } {
+    board_post<AckResult>(remote, "ack", std.json.encode(RemoteAck {
+        from: from.clone(),
+        seq,
+        resolution: resolution.clone(),
+        commit: commit.clone(),
+        note: note.clone(),
+    }))?
+}
+
+/// A refused `ready` arrives as HTTP 409 carrying a normal `ReadyResult`.
+fn remote_ready(remote: Remote, handle: str, seen_seq: u64, patch: AgentPatch) -> ReadyResult
+    needs { std.sys.Process } fails { RemoteError } {
+    let body = std.json.encode(RemoteReady {
+        from: handle.clone(),
+        seen_seq,
+        branch: patch.branch.clone(),
+        commit: patch.commit.clone(),
+        summary: patch.summary.clone(),
+    })
+    let reply = http_request(remote, "POST", "/boards/${remote.board_id}/ready", .Some(body))?
+    if !is_success(reply.status) && reply.status != 409 { fail status_error(reply) }
+    decode_reply<ReadyResult>(reply)?
+}
+
+fn remote_read(remote: Remote, channel: str, since: u64, thread_id: Option<str>) -> ReadResult
+    needs { std.sys.Process } fails { RemoteError } {
+    let query = "read?channel=${url_encode(channel)}&since=$since"
+    if thread_id is .Some(id) { query.push("&thread=${url_encode(id)}") }
+    board_get<ReadResult>(remote, query)?
+}
+
+fn remote_inbox(remote: Remote, handle: str, peek: bool) -> InboxResult
+    needs { std.sys.Process } fails { RemoteError } {
+    board_get<InboxResult>(remote, "inbox?handle=${url_encode(handle)}&peek=$peek")?
+}
+
+fn remote_status(remote: Remote) -> BoardStatus
+    needs { std.sys.Process } fails { RemoteError } {
+    board_get<BoardStatus>(remote, "status")?
+}
+
+fn is_rpc_reply(body: str) -> bool {
+    try {
+        let value = std.json.Value.parse(body)?
+        value.is_array() || value.get_view("jsonrpc").is_some()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+/// The `id` a proxy failure must answer. `None` for a notification, which gets no response.
+fn failed_rpc_id(line: str) -> Option<str> {
+    try {
+        let request = std.json.Value.parse(line)?
+        if request.is_array() { .Some("null") } else { rpc_id_json(request) }
+    } catch {
+        std.json.Bad { .. } => .Some("null")
+    }
+}
+
+/// Forwards one JSON-RPC frame. A failed request is answered with a JSON-RPC error so the
+/// client is not left waiting, and the proxy keeps serving.
+fn forward_mcp_line(remote: Remote, line: str) -> Option<str>
+    needs { std.sys.Process, std.sys.Stdio } {
+    let frame = line.trim()
+    if frame.is_empty() { return .None }
+    try {
+        let reply = http_request(remote, "POST", "/boards/${remote.board_id}/mcp", .Some(frame.clone()))?
+        let body = reply.body.trim()
+        if is_success(reply.status) && body.is_empty() { return .None }
+        if !is_rpc_reply(body) { fail status_error(reply) }
+        .Some(body.clone())
+    } catch {
+        RemoteError { message, .. } => {
+            std.sys.Stdio.eprintln("locust: $message")
+            let .Some(id_json) = failed_rpc_id(frame) else { return .None }
+            .Some(rpc_err_json(id_json, -32000, message))
+        }
+    }
+}

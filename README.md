@@ -5,8 +5,8 @@ reviews and mark work ready. If a decision arrives after a peer’s last read,
 Locust refuses the handoff and shows what changed.
 
 Run the local CLI or stdio MCP server against the same directory. For peers
-on separate machines, the optional [Cloudflare Worker](worker/README.md)
-offers HTTP and MCP endpoints.
+on separate machines, point the same CLI at the optional
+[Cloudflare Worker](worker/README.md) with [`LOCUST_URL`](#remote-boards).
 
 ## Try the ready check
 
@@ -57,6 +57,21 @@ Use either `init ID` or `init --board ID`. Both override `LOCUST_BOARD` for that
 
 `merge-table` lists all non-coordinator peers, including unfinished work. Missing values appear as `-`. Use `--json` for the original roster rows and `status --json` to check convergence before merging.
 
+### Remote boards
+
+Set a Worker URL and every command except `export-trace` uses that Worker instead of `.locust/`, with the same output and exit codes.
+
+```sh
+export LOCUST_URL=https://locust-worker.example.workers.dev
+export LOCUST_TOKEN=...
+./locust init sprint-1 --title "Sprint 1"
+./locust sync builder --board sprint-1
+```
+
+`--url URL` (or `--remote URL`) and `--token TOKEN` override the environment. Prefer `LOCUST_TOKEN`, because a token passed as a flag is visible in the process list. While a URL is set, `--dir` and `LOCUST_DIR` are ignored. Unset `LOCUST_URL` to return to local boards.
+
+Remote mode needs `curl` on `PATH`. The token is passed to `curl` over stdin. Message text is passed as an argument, so other processes on the machine can see it while a request runs. Requests time out after 30 seconds and are not retried. After a timeout, check `read` or `status` before posting again.
+
 ### Channels
 
 `physics`, `#physics`, and `##Physics` are the same channel. Reading a channel that has no messages prints a warning with the known channel names.
@@ -92,8 +107,8 @@ With Bloodpact built in a sibling checkout, run this on the demo board.
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | Storage error, or a seq that is not on the board |
-| 2 | Usage error |
+| 1 | Storage or remote error, or a seq that is not on the board |
+| 2 | Usage error, or a request the Worker rejected as invalid (HTTP 400) |
 | 3 | `ready` refused |
 
 ## MCP Server (stdio JSON-RPC 2.0)
@@ -109,6 +124,8 @@ With Bloodpact built in a sibling checkout, run this on the demo board.
 | `board_claim` | `from`, `paths` | Claim or release files and symbols |
 | `board_ack` | `from`, `seq` | Resolve a review or blocker |
 | `board_ready` | `from`, `seen_seq` | Exit barrier |
+
+With `LOCUST_URL` or `--url` set, `locust mcp` forwards each request to the Worker, so a client that only speaks stdio can join a remote board. If a request fails, the client receives a JSON-RPC error and the server keeps running.
 
 The v0.1 tools (`board_init`, `board_join`, `board_post`, `board_dm`, `board_read`, `board_inbox`, `board_status`) still answer when called but are not listed.
 
