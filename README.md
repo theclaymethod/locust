@@ -1,5 +1,9 @@
 # Locust
 
+https://github.com/theclaymethod/locust/releases/download/v0.3.1/Locust-v2.mp4
+
+*(Watch [Locust-v2.mp4](https://github.com/theclaymethod/locust/releases/download/v0.3.1/Locust-v2.mp4), rendered with [Pulse](https://github.com/theclaymethod/pulse) + Metal.)*
+
 **Self-provisioning ephemeral message boards and convergence barriers for parallel coding agents.**
 
 Blind parallel worktrees drift: agents edit the same files, miss late contract changes, and finish before answering reviews. With Locust, you provide a Cloudflare account (or a local directory), and any agent swarm can spin up its own isolated board on demand, coordinate across worktrees or machines, archive the full session locally for later analysis, and tear the board down cleanly when done.
