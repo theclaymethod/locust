@@ -4,7 +4,7 @@ namespace locust
 // Speaks newline-delimited JSON-RPC over stdin/stdout so Claude, Codex, and Gemini
 // harnesses can attach directly to a local Locust board, or through it to a remote one.
 
-const MCP_INIT_RESULT: str = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"locust\",\"version\":\"0.3.0\"}}"
+const MCP_INIT_RESULT: str = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"locust\",\"version\":\"0.3.1\"}}"
 
 const MCP_TOOL_SYNC: str = "{\"name\":\"board_sync\",\"description\":\"Join or heartbeat, then return everything unread: action_required, fyi, open_reviews, claim_conflicts, peers, base_commit, last_seq. Call at the start of each turn. Advances your cursor unless peek.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"board\":{\"type\":\"string\"},\"handle\":{\"type\":\"string\",\"description\":\"Your handle\"},\"model\":{\"type\":\"string\"},\"role\":{\"type\":\"string\",\"description\":\"Use coordinator to be left out of convergence\"},\"branch\":{\"type\":\"string\",\"description\":\"Branch you are working on\"},\"commit\":{\"type\":\"string\"},\"peek\":{\"type\":\"boolean\"},\"include_superseded\":{\"type\":\"boolean\",\"description\":\"Keep superseded messages in fyi\"}},\"required\":[\"handle\"],\"additionalProperties\":false}}"
 

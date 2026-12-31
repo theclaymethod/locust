@@ -1,3 +1,4 @@
+import { AuthError, authenticate, authorizeAction, authorizeBoard, mintToken } from "./auth";
 import type { Env } from "./board_do";
 import { getTaskDeliveryReadiness, readTaskMirror, readyTaskPeer } from "./context_tasks";
 import { handleMcp } from "./mcp";
@@ -50,19 +51,6 @@ const errorResponse = (status: number, error: string, headers?: HeadersInit): Re
 const methodNotAllowed = (allow: string): Response =>
   errorResponse(405, `method not allowed; use ${allow}`, { Allow: allow });
 
-/** Hashing first gives `timingSafeEqual` equal-length inputs without revealing the token's length. */
-async function isAuthorized(request: Request, env: Env): Promise<boolean> {
-  if (env.LOCUST_TOKEN === undefined) return true;
-  const presented = /^Bearer +(\S+)$/i.exec(request.headers.get("Authorization") ?? "")?.[1];
-  if (presented === undefined) return false;
-  const encoder = new TextEncoder();
-  const [actual, expected] = await Promise.all([
-    crypto.subtle.digest("SHA-256", encoder.encode(presented)),
-    crypto.subtle.digest("SHA-256", encoder.encode(env.LOCUST_TOKEN)),
-  ]);
-  return crypto.subtle.timingSafeEqual(actual, expected);
-}
-
 /** An empty body is allowed, since `init` and `reset` need no fields. */
 async function bodyArgs(request: Request): Promise<Args> {
   const bytes = await request.arrayBuffer();
@@ -104,14 +92,14 @@ async function route(request: Request, env: Env): Promise<Response> {
     if (request.method !== "GET") return methodNotAllowed("GET");
     return Response.json({ ok: true, service: "locust-worker", version: VERSION });
   }
-  if (!(await isAuthorized(request, env))) {
-    return errorResponse(401, "missing or invalid bearer token", { "WWW-Authenticate": "Bearer" });
-  }
+  const principal = await authenticate(request, env);
 
   const [, taskId, taskAction] = /^\/tasks\/([^/]+)\/([^/]+)$/.exec(url.pathname) ?? [];
   if (taskId !== undefined && taskAction !== undefined) {
+    authorizeBoard(principal, taskId);
     if (taskAction === "mirror") {
       if (request.method !== "GET") return methodNotAllowed("GET");
+      authorizeAction(principal, "mirror");
       const rawSince = singleParam(url.searchParams, "since");
       const since = rawSince === null ? 0 : /^\d+$/.test(rawSince) ? Number(rawSince) : NaN;
       if (!Number.isSafeInteger(since)) throw new ArgError("since must be a non-negative integer");
@@ -119,27 +107,38 @@ async function route(request: Request, env: Env): Promise<Response> {
     }
     if (taskAction === "delivery") {
       if (request.method !== "GET") return methodNotAllowed("GET");
+      authorizeAction(principal, "delivery");
       return Response.json(await getTaskDeliveryReadiness(env, taskId));
     }
     if (taskAction === "ready") {
       if (request.method !== "POST") return methodNotAllowed("POST");
-      const result = await readyTaskPeer(env, taskId, await bodyArgs(request));
+      const args = await bodyArgs(request);
+      authorizeAction(principal, "ready", args);
+      const result = await readyTaskPeer(env, taskId, args);
       return Response.json(result, { status: result.ok ? 200 : 409 });
     }
     return errorResponse(404, "not found");
   }
 
   const [, boardId, action] = /^\/boards\/([^/]+)\/([^/]+)$/.exec(url.pathname) ?? [];
+  if (boardId !== undefined) authorizeBoard(principal, boardId);
   if (url.pathname === "/mcp" || action === "mcp") {
     if (request.method !== "POST") return methodNotAllowed("POST");
-    return handleMcp(request, env, boardId ?? DEFAULT_BOARD);
+    const defaultBoard = principal.kind === "scoped" ? principal.claims.board : DEFAULT_BOARD;
+    return handleMcp(request, env, principal, boardId ?? defaultBoard);
+  }
+  if (boardId !== undefined && action === "mint") {
+    if (request.method !== "POST") return methodNotAllowed("POST");
+    authorizeAction(principal, "mint");
+    return Response.json(await mintToken(env, principal, boardId, await bodyArgs(request)));
   }
   const target = action === undefined ? undefined : ROUTES.get(action);
-  if (boardId === undefined || target === undefined) return errorResponse(404, "not found");
+  if (boardId === undefined || action === undefined || target === undefined) return errorResponse(404, "not found");
   if (request.method !== target.method) return methodNotAllowed(target.method);
 
   const board = openBoard(env, boardId);
   const args = target.method === "GET" ? queryArgs(url.searchParams) : await bodyArgs(request);
+  authorizeAction(principal, action, args);
   const result = await target.run(board, args);
   const refused = action === "ready" && "ok" in result && result.ok === false;
   return Response.json(result, { status: refused ? 409 : 200 });
@@ -149,6 +148,10 @@ async function respond(request: Request, env: Env): Promise<Response> {
   try {
     return await route(request, env);
   } catch (error) {
+    if (error instanceof AuthError) {
+      const headers = error.status === 401 ? { "WWW-Authenticate": "Bearer" } : undefined;
+      return errorResponse(error.status, error.message, headers);
+    }
     if (error instanceof ArgError) return errorResponse(400, error.message);
     if (error instanceof UnknownSeqError) return errorResponse(404, error.message);
     console.error({ message: "request failed", method: request.method, error: String(error) });

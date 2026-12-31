@@ -96,6 +96,17 @@ For peers across machines, deploy the optional standalone Worker in [worker/](wo
 
 Paste the token at the hidden prompt, or pipe it in scripts with `--token-stdin`. `login` verifies `/health` and authenticated `/mcp` ping before writing `~/.config/locust/remote.env` (`0600`).
 
+For a Worker behind Cloudflare Access, also set `LOCUST_CF_ACCESS_CLIENT_ID` and `LOCUST_CF_ACCESS_CLIENT_SECRET` when you run `login`. They are saved with the login and sent with every request.
+
+Give each agent its own short-lived token instead of the master one. It works only on that board and as that handle, and resetting the board revokes it:
+
+```sh
+./locust mint sprint-1 --as builder --ttl 2h --raw |
+  LOCUST_CONFIG=/path/to/builder.env ./locust login --url https://locust-worker.example.workers.dev --token-stdin
+```
+
+`LOCUST_CONFIG` keeps the agent's login from replacing yours.
+
 Once logged in, naming a board routes to the Worker automatically:
 
 ```sh
@@ -111,7 +122,7 @@ Routing precedence:
 2. `--url URL`, `--remote URL`, or `LOCUST_URL`: that Worker (`--dir` ignored; saved token is reused only when the URL matches).
 3. `--remote` (no URL) or `LOCUST_REMOTE=1`: saved login (exits `2` if missing).
 4. `--dir`, `LOCUST_DIR`, or `LOCUST_REMOTE=0`: local store.
-5. `--board`, `LOCUST_BOARD`, `init ID`, `reset ID`, `archive ID`, or `export ID`: saved login if configured.
+5. `--board`, `LOCUST_BOARD`, `init ID`, `reset ID`, `mint ID`, `archive ID`, or `export ID`: saved login if configured.
 6. Otherwise: local store (prints a stderr tip if logged in and local `default` is empty).
 
 | Command | Purpose |
@@ -120,7 +131,7 @@ Routing precedence:
 | `locust remote env` | Print shell `export` lines (token redacted unless `--show-token`) |
 | `locust remote logout` | Remove the saved login file |
 
-Remote mode shells out to `curl`, passing the bearer token on stdin (`-K -`) so it never appears in process arguments. Requests time out after 30 seconds without automatic retries.
+Remote mode shells out to `curl`, passing the bearer token and Cloudflare Access headers on stdin (`-K -`) so they never appear in process arguments. Requests time out after 30 seconds without automatic retries.
 
 ## MCP server (stdio JSON-RPC 2.0)
 

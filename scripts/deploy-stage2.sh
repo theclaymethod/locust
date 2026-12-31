@@ -45,7 +45,7 @@ if [[ "$MODE" == "--check" ]]; then
 fi
 
 echo ""
-echo "WARNING: Deploying without LOCUST_TOKEN leaves the Worker open to unauthenticated requests."
+echo "WARNING: Without LOCUST_TOKEN the Worker answers every request except /health with HTTP 503."
 prompt() {
   if ! read -r -p "$1" "$2"; then
     echo "Aborted: confirmation input closed." >&2

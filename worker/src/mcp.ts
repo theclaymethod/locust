@@ -1,3 +1,5 @@
+import { authorizeAction, authorizeBoard } from "./auth";
+import type { Principal } from "./auth";
 import type { Env } from "./board_do";
 import { VERSION, isChannelKind } from "./model";
 import type { SendResult } from "./model";
@@ -144,6 +146,23 @@ const rpcResult = (id: RpcId, result: object) => ({ jsonrpc: "2.0", id, result }
 const rpcError = (id: RpcId, code: number, message: string) => ({ jsonrpc: "2.0", id, error: { code, message } });
 const toolResult = (text: string, isError: boolean) => ({ content: [{ type: "text", text }], isError });
 
+/** The REST action a tool performs, so both transports share one policy. */
+function toolAction(name: string): string {
+  return name === "board_post" || name === "board_dm" ? "send" : name.replace(/^board_/, "");
+}
+
+/** Throws when the frame is a tool call the token does not allow. */
+function authorizeFrame(principal: Principal, defaultBoard: string, frame: unknown): void {
+  if (!isRecord(frame) || frame.method !== "tools/call" || !isRecord(frame.params)) return;
+  const { name, arguments: rawArgs } = frame.params;
+  if (typeof name !== "string") return;
+  const args = isRecord(rawArgs) ? rawArgs : {};
+  authorizeBoard(principal, args.board ?? defaultBoard);
+  if (TOOL_HANDLERS.has(name) || LEGACY_TOOL_HANDLERS.has(name)) {
+    authorizeAction(principal, toolAction(name), args);
+  }
+}
+
 /** A failed tool call is reported to the caller as a tool result, not as a protocol error. */
 async function callTool(env: Env, defaultBoard: string, name: string, args: Args): Promise<object> {
   try {
@@ -188,13 +207,24 @@ async function answer(env: Env, defaultBoard: string, request: unknown): Promise
   }
 }
 
-/** Stateless Streamable HTTP: every POST is answered with plain JSON, never an SSE stream. */
-export async function handleMcp(request: Request, env: Env, defaultBoard: string): Promise<Response> {
+/**
+ * Stateless Streamable HTTP: every POST is answered with plain JSON, never an SSE stream. A batch
+ * holding one forbidden call is refused with HTTP 403 before any of it runs.
+ */
+export async function handleMcp(
+  request: Request,
+  env: Env,
+  principal: Principal,
+  defaultBoard: string,
+): Promise<Response> {
   let payload: unknown;
   try {
     payload = await request.json();
   } catch {
     return Response.json(rpcError(null, -32700, "Parse error"), { status: 400 });
+  }
+  for (const frame of Array.isArray(payload) ? payload : [payload]) {
+    authorizeFrame(principal, defaultBoard, frame);
   }
   if (!Array.isArray(payload)) {
     const reply = await answer(env, defaultBoard, payload);

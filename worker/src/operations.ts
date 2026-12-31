@@ -56,7 +56,7 @@ function strList(args: Args, key: string): string[] {
   return value;
 }
 
-function handleArg(args: Args, key: string): string {
+export function handleArg(args: Args, key: string): string {
   const handle = required(optStr(args, key), key);
   if (!isValidId(handle)) throw new ArgError(`invalid ${key}: ${handle}`);
   return handle;

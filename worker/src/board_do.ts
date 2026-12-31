@@ -38,6 +38,8 @@ import type {
 export interface Env {
   BOARD_DO: DurableObjectNamespace<BoardDO>;
   LOCUST_TOKEN?: string;
+  /** Local dev only: `1` or `true` allows unauthenticated requests while `LOCUST_TOKEN` is unset. */
+  LOCUST_DEV_ALLOW_UNAUTH?: string;
 }
 
 /** A `supersedes`, `reply_to`, or ack target that is not on the board. */
@@ -83,7 +85,8 @@ const SCHEMA = `
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     base_commit TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    epoch INTEGER NOT NULL DEFAULT 1
   );
   CREATE TABLE IF NOT EXISTS agents (
     handle TEXT PRIMARY KEY,
@@ -143,6 +146,21 @@ export class BoardDO extends DurableObject<Env> {
     this.#sql = ctx.storage.sql;
     void ctx.blockConcurrencyWhile(async () => {
       this.#sql.exec(SCHEMA);
+      this.#addMissingEpochColumn();
+    });
+  }
+
+  /** The epoch that scoped tokens must carry. Reading it never creates the board. */
+  epoch(boardId: string): number {
+    const [row] = this.#sql.exec<{ epoch: number }>("SELECT epoch FROM boards WHERE id = ?", boardId).toArray();
+    return row?.epoch ?? 1;
+  }
+
+  /** Creates the board if missing, so that a later reset has an epoch to advance. */
+  ensureEpoch(boardId: string): number {
+    return this.#atomically(() => {
+      this.#ensureBoard(boardId);
+      return this.epoch(boardId);
     });
   }
 
@@ -150,12 +168,15 @@ export class BoardDO extends DurableObject<Env> {
     return this.#atomically(() => this.#ensureBoard(boardId, options.title, options.base_commit));
   }
 
-  /** Empties the board and restarts its `seq` at 1. The title and base commit stay unless given. */
+  /**
+   * Empties the board, restarts its `seq` at 1 and revokes every scoped token minted for it. The
+   * title and base commit stay unless given.
+   */
   reset(boardId: string, options: { title?: string; base_commit?: string } = {}): Board {
     return this.#atomically(() => {
       for (const table of ["messages", "agents", "cursors", "claims"]) this.#sql.exec(`DELETE FROM ${table}`);
       this.#ensureBoard(boardId);
-      this.#sql.exec("UPDATE boards SET created_at = ? WHERE id = ?", now(), boardId);
+      this.#sql.exec("UPDATE boards SET created_at = ?, epoch = epoch + 1 WHERE id = ?", now(), boardId);
       return this.#ensureBoard(boardId, options.title, options.base_commit);
     });
   }
@@ -370,6 +391,13 @@ export class BoardDO extends DurableObject<Env> {
       this.#ensureBoard(boardId);
       return this.#log().messages.filter((msg) => msg.seq > sinceSeq);
     });
+  }
+
+  /** Upgrades boards stored before v0.3.1. */
+  #addMissingEpochColumn(): void {
+    const columns = this.#sql.exec<{ name: string }>("PRAGMA table_info(boards)").toArray();
+    if (columns.some(({ name }) => name === "epoch")) return;
+    this.#sql.exec("ALTER TABLE boards ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1");
   }
 
   #atomically<T>(transition: () => T): T {

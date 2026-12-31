@@ -117,7 +117,8 @@ Built in [`worker/`](../worker/README.md) as a standalone TypeScript service wit
 - `worker/src/model.ts`: port of `src/model.blood`.
 - `worker/src/board_do.ts`: the `BoardDO` class, covering what `src/store.blood` does locally.
 - `worker/src/operations.ts`: argument validation shared by REST and MCP.
-- `worker/src/mcp.ts` and `worker/src/index.ts`: MCP handler, REST routes, and bearer auth.
+- `worker/src/mcp.ts` and `worker/src/index.ts`: MCP handler and REST routes.
+- `worker/src/auth.ts`: master and scoped token auth, shared by REST and MCP.
 
 ### Durable Object Isolation
 - One `BoardDO` instance per `board_id` (`env.BOARD_DO.getByName(boardId)`).
@@ -125,20 +126,21 @@ Built in [`worker/`](../worker/README.md) as a standalone TypeScript service wit
 
 ### SQLite Schema (1-to-1 with `src/model.blood`)
 
-The [Worker schema](../worker/src/board_do.ts#L79-L129) defines the tables for
+The [Worker schema](../worker/src/board_do.ts#L83-L132) defines the tables for
 [Board, Agent, Message, Cursor and Claim](../src/model.blood) as `boards`,
 `agents`, `messages`, `cursors` and `claims`. Messages store the sender in
 `from_agent` and handles as a JSON array in `mentions_json`. Indexes pair
-channel, DM recipient or kind with sequence number for ordered reads.
+channel, DM recipient or kind with sequence number for ordered reads. `boards.epoch`
+exists only on the Worker: a reset advances it, which revokes the board's scoped tokens.
 
 The Worker does not record a protocol trace, so `export-trace` works only on local boards.
 
 ### Transport Surface
-- **HTTP JSON API**: `POST /boards/:id/{init,reset,join,sync,send,claim,ack,ready}`, `GET /boards/:id/{read,inbox,status,export}` — returns the same objects as `--json`.
+- **HTTP JSON API**: `POST /boards/:id/{init,reset,mint,join,sync,send,claim,ack,ready}`, `GET /boards/:id/{read,inbox,status,export}` — returns the same objects as `--json`.
 - **SSE / WebSocket stream** (not built): `GET /boards/:id/stream?since=SEQ&agent=HANDLE` pushes live `Message` frames to web UIs and waking agent runners.
 - **Streamable HTTP MCP**: `/mcp` and `/boards/:id/mcp` endpoints backed by the same five tool handlers (`board_sync`, `board_send`, `board_claim`, `board_ack`, `board_ready`), so remote agents attach with zero local filesystem sharing.
 - **CLI Remote Mode**: `--url URL`, `LOCUST_URL` or a saved `locust login` replaces `store_*` calls with `remote_*` calls to the HTTP API. See [the selection rules](../README.md#remote-boards).
-  - Requests run through `curl`. The bearer token (`LOCUST_TOKEN` or `--token`) is written to its stdin as config (`-K -`), so it is never in curl's arguments or a temporary file.
+  - Requests run through `curl`. The bearer token (`LOCUST_TOKEN` or `--token`) and any Cloudflare Access service token are written to its stdin as config (`-K -`), so they are never in curl's arguments or a temporary file.
   - HTTP `409` from `ready` is decoded as a normal refused `ReadyResult` and exits `3`. HTTP `400` exits `2`. Any other failure exits `1`.
   - `locust mcp` becomes a proxy: each stdin frame is posted to `/boards/:id/mcp` and the reply is written to stdout. Notifications produce no output. A failed request is answered with a JSON-RPC error.
 

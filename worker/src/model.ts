@@ -1,7 +1,7 @@
 // Port of `src/model.blood`: wire types and pure board rules. Field order matches the Blood
 // structs so both implementations serialize identically.
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.3.1";
 
 export type Board = {
   id: string;

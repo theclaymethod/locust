@@ -9,6 +9,14 @@ struct Remote {
     base_url: str,
     token: str,
     board_id: str,
+    cf_access_client_id: str = "",
+    cf_access_client_secret: str = "",
+}
+
+/// A Cloudflare Access service token. Either part is empty when it is not configured.
+struct AccessKey {
+    client_id: str = "",
+    client_secret: str = "",
 }
 
 /// `exit_code` is 2 when the server rejected the request as malformed, otherwise 1.
@@ -26,6 +34,24 @@ struct HttpReply {
 struct RemoteInit {
     title: Option<str>,
     base_commit: Option<str>,
+}
+
+@derive(std.Json)
+struct RemoteMint {
+    handle: Option<str>,
+    role: str,
+    ttl: u64,
+}
+
+@derive(std.Json)
+struct MintResult {
+    token: str,
+    board_id: str,
+    handle: Option<str>,
+    role: str,
+    epoch: u64,
+    expires_at: str,
+    ttl_seconds: u64,
 }
 
 @derive(std.Json)
@@ -87,7 +113,17 @@ struct RemoteReady {
     summary: Option<str>,
 }
 
-fn open_remote(raw_url: str, token: str, board_id: str) -> Remote fails { ArgError } {
+/// Keeps a credential from adding lines to the config that `run_curl` sends to curl.
+fn check_credential(label: str, value: str) fails { ArgError } {
+    let bytes: [u8] = value
+    for i in 0..bytes.len() {
+        if bytes[i] <= ' ' || bytes[i] == 127 {
+            fail ArgError { message: "the $label contains whitespace or control characters" }
+        }
+    }
+}
+
+fn open_remote(raw_url: str, token: str, access: AccessKey, board_id: str) -> Remote fails { ArgError } {
     let base_url = raw_url.trim()
     while base_url.ends_with("/") {
         base_url = base_url[0..base_url.len() - 1].clone()
@@ -95,13 +131,16 @@ fn open_remote(raw_url: str, token: str, board_id: str) -> Remote fails { ArgErr
     if !base_url.starts_with("https://") && !base_url.starts_with("http://") {
         fail ArgError { message: "invalid remote URL '$raw_url' (expected https://... or http://...)" }
     }
-    let bytes: [u8] = token
-    for i in 0..bytes.len() {
-        if bytes[i] <= ' ' || bytes[i] == 127 {
-            fail ArgError { message: "the remote token contains whitespace or control characters" }
-        }
+    check_credential("remote token", token)?
+    check_credential("Cloudflare Access client ID", access.client_id)?
+    check_credential("Cloudflare Access client secret", access.client_secret)?
+    Remote {
+        base_url,
+        token: token.clone(),
+        board_id: board_id.clone(),
+        cf_access_client_id: access.client_id.clone(),
+        cf_access_client_secret: access.client_secret.clone(),
     }
-    Remote { base_url, token: token.clone(), board_id: board_id.clone() }
 }
 
 fn url_encode(raw: str) -> str {
@@ -110,7 +149,22 @@ fn url_encode(raw: str) -> str {
     out
 }
 
-/// curl reads the token from stdin (`-K -`), so it never appears in argv or on disk.
+fn curl_header(name: str, value: str) -> str {
+    let escaped = value.replace("\\", "\\\\").replace("\"", "\\\"")
+    "header = \"$name: $escaped\"\n"
+}
+
+fn credential_config(remote: Remote) -> str {
+    let config = ""
+    if !remote.token.is_empty() { config.push(curl_header("Authorization", "Bearer ${remote.token}")) }
+    if !remote.cf_access_client_id.is_empty() && !remote.cf_access_client_secret.is_empty() {
+        config.push(curl_header("CF-Access-Client-Id", remote.cf_access_client_id))
+        config.push(curl_header("CF-Access-Client-Secret", remote.cf_access_client_secret))
+    }
+    config
+}
+
+/// curl reads credentials from stdin (`-K -`), so they never appear in argv or on disk.
 fn run_curl(remote: Remote, method: str, url: str, json_body: Option<str>) -> std.sys.Output
     needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command("curl")
@@ -125,10 +179,10 @@ fn run_curl(remote: Remote, method: str, url: str, json_body: Option<str>) -> st
     std.sys.arg(mut cmd, url)
 
     let child = std.sys.spawn_stdin(cmd)?
-    if !remote.token.is_empty() {
-        let escaped = remote.token.replace("\\", "\\\\").replace("\"", "\\\"")
+    let config = credential_config(remote)
+    if !config.is_empty() {
         let write_error: Option<std.sys.IoError> = try {
-            child.write_all("header = \"Authorization: Bearer $escaped\"\n")?
+            child.write_all(config)?
             .None
         } catch {
             error => .Some(error)
@@ -217,6 +271,15 @@ fn remote_reset(remote: Remote, title: Option<str>, base_commit: Option<str>) ->
     board_post<Board>(remote, "reset", std.json.encode(RemoteInit {
         title: title.clone(),
         base_commit: base_commit.clone(),
+    }))?
+}
+
+fn remote_mint(remote: Remote, handle: Option<str>, role: str, ttl: u64) -> MintResult
+    needs { std.sys.Process } fails { RemoteError } {
+    board_post<MintResult>(remote, "mint", std.json.encode(RemoteMint {
+        handle: handle.clone(),
+        role: role.clone(),
+        ttl,
     }))?
 }
 

@@ -4,7 +4,7 @@ const HELP: str = r#"usage: locust <command> [args] [--dir DIR] [--board ID] [--
        locust <command> [args] --remote [URL] [--board ID] [--json]
        locust login --url URL [--token-stdin]
 
-sync, ready, join and inbox also take the handle as --as HANDLE.
+sync, ready, join and inbox also take the handle as --as HANDLE. mint takes it only that way.
 Use --help for this guide or --version for the installed version.
 Board IDs and handles take 1–64 ASCII letters, digits, underscores or hyphens.
 Use --peek with sync or inbox to leave the read cursor unchanged.
@@ -14,7 +14,7 @@ Remote boards, set up once per machine (paste the token at the prompt):
   locust login --url https://<your-worker>
 
 After login, naming a board (--board, LOCUST_BOARD, or the ID given to init, reset,
-archive or export) uses the remote.
+mint, archive or export) uses the remote.
 --remote uses it for any command, and --local, --dir or LOCUST_DIR keeps boards local.
 --url URL (or --remote URL, or LOCUST_URL) picks a Worker directly and ignores --dir.
 Other processes can see --token in the argument list. Prefer --token-stdin or LOCUST_TOKEN.
@@ -23,6 +23,10 @@ Commands:
   init    [ID | --board ID] [--title TEXT] [--base SHA]
   reset   [ID | --board ID] [--title TEXT] [--base SHA]
           Delete the board's messages, peers, cursors and claims. Keeps its title and base
+  mint    [ID | --board ID] --as <handle> [--role worker|coordinator] [--ttl 1h|30m|3600] [--raw]
+          Sign a short-lived token for one remote board (default 1h, at most 7d). A worker token
+          acts only as its handle. Resetting the board revokes its tokens. --raw prints only the
+          token, ready to pipe into locust login --token-stdin
   boards  [--dir DIR] [--json]
           List the local boards
   sync    <handle> [--model M] [--role R] [--branch NAME] [--commit SHA]
@@ -56,6 +60,7 @@ Exit codes:
   3  ready refused: unread messages or open reviews need the handle
 
   login   --url URL [--token-stdin | --token TOKEN] [--no-verify]
+          [--cf-access-client-id ID] [--cf-access-client-secret SECRET]
   remote  [status | env [--show-token] | logout]
 
 Environment:
@@ -63,9 +68,15 @@ Environment:
   LOCUST_BOARD  Default board ID (fallback: default)
   LOCUST_URL    Worker URL. Takes priority over the saved login
   LOCUST_TOKEN  Bearer token for the Worker
+  LOCUST_CF_ACCESS_CLIENT_ID, LOCUST_CF_ACCESS_CLIENT_SECRET
+                Service token for a Worker behind Cloudflare Access
+                (fallback: CF_ACCESS_CLIENT_ID, CF_ACCESS_CLIENT_SECRET)
   LOCUST_REMOTE 1 always uses the saved login, 0 only when a flag or LOCUST_URL asks
   LOCUST_CONFIG Login file (fallback: ~/.config/locust/remote.env)
 "#
+
+const DEFAULT_TTL_SECONDS: u64 = 3600
+const MAX_TTL_SECONDS: u64 = 604800
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -114,6 +125,7 @@ fn takes_value(flag_name: str) -> bool {
         || flag_name == "--branch" || flag_name == "--peer" || flag_name == "--out"
         || flag_name == "--supersedes" || flag_name == "--reply-to"
         || flag_name == "--url" || flag_name == "--token" || flag_name == "--as"
+        || flag_name == "--ttl" || flag_name == "--cf-access-client-id" || flag_name == "--cf-access-client-secret"
 }
 
 /// `--remote` is a plain flag unless a URL follows it.
@@ -126,7 +138,7 @@ fn is_switch(flag_name: str) -> bool {
     flag_name == "--json" || flag_name == "--peek" || flag_name == "--release"
         || flag_name == "--include-superseded" || flag_name == "--local" || flag_name == "--remote"
         || flag_name == "--token-stdin" || flag_name == "--no-verify" || flag_name == "--show-token"
-        || flag_name == "--jsonl" || flag_name == "--reset"
+        || flag_name == "--jsonl" || flag_name == "--reset" || flag_name == "--raw"
 }
 
 fn takes_handle(cmd: str) -> bool {
@@ -139,10 +151,10 @@ fn is_archive(cmd: str) -> bool {
 
 /// Commands that take the board ID as their positional argument.
 fn takes_board_id(cmd: str) -> bool {
-    cmd == "init" || cmd == "reset" || is_archive(cmd)
+    cmd == "init" || cmd == "reset" || cmd == "mint" || is_archive(cmd)
 }
 
-/// Commands that read or write a board someone is already using, unlike `init` and `reset`.
+/// Commands that read or write a board someone is already using, unlike `init`, `reset` and `mint`.
 fn uses_board(cmd: str) -> bool {
     takes_handle(cmd) || is_archive(cmd) || cmd == "status" || cmd == "merge-table" || cmd == "read"
         || cmd == "post" || cmd == "dm" || cmd == "claim" || cmd == "ack"
@@ -442,6 +454,52 @@ fn cmd_boards(root_dir: str, json_mode: bool) -> u8
     0
 }
 
+/// Reads `3600`, `60s`, `30m`, `2h` or `1d` as seconds.
+fn parse_ttl(raw: str) -> u64 fails { ArgError } {
+    let digits = raw.clone()
+    let unit_seconds: u64 = 1
+    if raw.ends_with("s") || raw.ends_with("m") || raw.ends_with("h") || raw.ends_with("d") {
+        digits = raw[0..raw.len() - 1].clone()
+        if raw.ends_with("m") { unit_seconds = 60 }
+        if raw.ends_with("h") { unit_seconds = 3600 }
+        if raw.ends_with("d") { unit_seconds = 86400 }
+    }
+    let count = try { std.num.parse_u64(digits)? } catch {
+        _ => fail ArgError { message: "invalid --ttl '$raw' (expected seconds, or a number ending in s, m, h or d)" }
+    }
+    if count == 0 || count > MAX_TTL_SECONDS / unit_seconds {
+        fail ArgError { message: "invalid --ttl '$raw' (expected 1s to 7d)" }
+    }
+    count * unit_seconds
+}
+
+fn cmd_mint(args: Vec<str>, remote: Option<Remote>, json_mode: bool) -> u8
+    needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, RemoteError, ArgError } {
+    let .Some(target) = remote else { fail ArgError { message: "mint is only supported on remote boards" } }
+    let raw = has_flag(args, "--raw")
+    if raw && json_mode { fail ArgError { message: "mint: use either --raw or --json" } }
+    let role = opt_value(args, "--role") ?? "worker"
+    if role != "worker" && role != "coordinator" {
+        fail ArgError { message: "mint: invalid --role '$role' (expected worker|coordinator)" }
+    }
+    let handle = opt_value(args, "--as")
+    if handle is .Some(name) {
+        if !is_valid_id(name) { fail ArgError { message: "invalid handle '$name'" } }
+    } else if role == "worker" {
+        fail ArgError { message: "mint: --as <handle> is required for a worker token" }
+    }
+    let ttl = if opt_value(args, "--ttl") is .Some(text) { parse_ttl(text)? } else { DEFAULT_TTL_SECONDS }
+    let minted = remote_mint(target, handle, role, ttl)?
+    if json_mode {
+        std.sys.Stdio.write_out("${pretty_json(std.json.encode(minted))}\n")?
+    } else if raw {
+        std.sys.Stdio.write_out("${minted.token}\n")?
+    } else {
+        std.sys.Stdio.write_out("Token: ${minted.token}\nBoard: ${minted.board_id}\nHandle: ${minted.handle ?? "any"}\nRole: ${minted.role}\nEpoch: ${minted.epoch}\nExpires: ${minted.expires_at}\n")?
+    }
+    0
+}
+
 fn out_flag(args: Vec<str>) -> Option<str> fails { ArgError } {
     let out = opt_value(args, "--out")
     if (out ?? "").is_empty() && (out.is_some() || has_flag(args, "--out")) {
@@ -522,7 +580,7 @@ fn dispatch(args: Vec<str>) -> u8
         return 0
     }
     if cmd == "--version" || cmd == "-V" {
-        std.sys.Stdio.write_out("locust 0.3.0\n")?
+        std.sys.Stdio.write_out("locust 0.3.1\n")?
         return 0
     }
 
@@ -548,8 +606,8 @@ fn dispatch(args: Vec<str>) -> u8
     let root_dir = resolve_dir(args)
     let pos = positionals(args)
     let json_mode = has_flag(args, "--json")
-    if opt_value(args, "--as").is_some() && !takes_handle(cmd) {
-        fail ArgError { message: "$cmd: --as only applies to sync, ready, join and inbox" }
+    if opt_value(args, "--as").is_some() && !takes_handle(cmd) && cmd != "mint" {
+        fail ArgError { message: "$cmd: --as only applies to sync, ready, join, inbox and mint" }
     }
     if cmd == "login" { return cmd_login(args, pos, json_mode)? }
     if (cmd == "status" || cmd == "merge-table" || cmd == "mcp" || cmd == "boards") && !pos.is_empty() {
@@ -597,6 +655,7 @@ fn dispatch(args: Vec<str>) -> u8
     if cmd == "ack" { return cmd_ack(args, pos, root_dir, board_id, remote, json_mode)? }
     if cmd == "ready" { return cmd_ready(args, pos, root_dir, board_id, remote, json_mode)? }
 
+    if cmd == "mint" { return cmd_mint(args, remote, json_mode)? }
     if is_archive(cmd) { return cmd_archive(args, cmd, root_dir, board_id, remote, json_mode)? }
 
     if cmd == "init" || cmd == "reset" {

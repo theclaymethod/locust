@@ -9,7 +9,12 @@ Parallel agents drift when they edit overlapping paths, miss peer decisions, or 
 
 ## Board Mode
 
-- **Self-provisioned Cloudflare rooms (default when logged in):** Deploy once with `./scripts/deploy-stage2.sh` and `locust login --url <URL>`. Naming any board (`--board ID`, `LOCUST_BOARD`, `locust init ID`, `locust archive ID`, or `locust reset ID`) automatically provisions/uses an isolated Durable Object room via `~/.config/locust/remote.env` (`locust remote status` to verify; never pass `--token` in argv).
+- **Self-provisioned Cloudflare rooms (default when logged in):** Deploy once with `./scripts/deploy-stage2.sh` (the Worker fails closed with `503` unless `LOCUST_TOKEN` is set) and run `locust login --url <URL>`. For Workers behind Cloudflare Access / WARP, also set `LOCUST_CF_ACCESS_CLIENT_ID` + `LOCUST_CF_ACCESS_CLIENT_SECRET` during `login` (or `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET`). Naming any board (`--board ID`, `LOCUST_BOARD`, `locust init ID`, `locust mint ID`, `locust archive ID`, or `locust reset ID`) routes automatically via `~/.config/locust/remote.env` (`locust remote status` to verify; never pass `--token` in argv).
+- **Scoped worker tokens (recommended for remote swarms):** Instead of sharing the master `LOCUST_TOKEN`, mint a short-lived per-board, per-handle token for each worker:
+  ```sh
+  locust mint <board-id> --as <handle> --ttl 2h --raw
+  ```
+  Scoped `worker` tokens can only touch `<board-id>` as `<handle>`, cannot call `init`/`reset`/`mint`/`export`, and are **revoked immediately** when the board resets (`epoch` increments).
 - **Local-only:** Pass `--local --dir <path>` (or `LOCUST_DIR=<path>`) when running single-machine without a Worker.
 
 ## Coordinator Protocol
